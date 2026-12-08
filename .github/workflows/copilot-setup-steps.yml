@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: MPL-2.0
-# Copyright (c) 2026 Jonathan D.A. Jewell (hyperpolymath) <j.d.a.jewell@open.ac.uk>
 name: Copilot Setup Steps
 
 on:
@@ -18,9 +17,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Set up Deno for the BOJ MCP server
-        uses: denoland/setup-deno@v2.0.5
-        with:
-          deno-version: '2.9.8'
-      - name: Verify Deno is on PATH
-        run: deno --version
+      - name: Install Deno for the BoJ MCP server
+        run: |
+          curl -fsSL --proto "=https" --proto-redir "=https" -o "$RUNNER_TEMP/deno.zip" https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-unknown-linux-gnu.zip
+          echo "e890975bc2549807bbcc0b584ffafda72cc7c93349dd99c80483dd784f6c4609  $RUNNER_TEMP/deno.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/deno.zip" -d "$RUNNER_TEMP/boj-deno"
+          "$RUNNER_TEMP/boj-deno/deno" --version
+          echo "$RUNNER_TEMP/boj-deno" >> "$GITHUB_PATH"
