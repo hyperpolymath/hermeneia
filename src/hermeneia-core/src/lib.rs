@@ -108,8 +108,8 @@ pub fn plan<S: StoreProvider>(store: &S, query: &Query) -> Result<Plan, PlanErro
 /// `invoke` — call a particular into a declared use.
 ///
 /// Resolve the subject, resolve the use-model to a floor, take the recorded
-/// transformation path, and lay it out as a DAG whose output node is the
-/// path's terminus. The verdict is then `floor ⊑ acc(terminus)`, computed by
+/// transformation path, and lay out the whole recorded history of the path's
+/// terminus as a DAG whose output node is that terminus. The verdict is then `floor ⊑ acc(terminus)`, computed by
 /// the checker.
 fn plan_invoke<S: StoreProvider>(store: &S, q: &Invoke) -> Result<Plan, PlanError> {
     // `show loss` needs the per-dimension residue vector, which the checker CLI
@@ -155,23 +155,58 @@ fn plan_invoke<S: StoreProvider>(store: &S, q: &Invoke) -> Result<Plan, PlanErro
         }
     };
 
-    // Lay out the DAG. Every node on the path becomes a Trope node; every
-    // recorded transformation becomes an edge carrying its declared grade.
-    let mut nodes = vec![Node::trope(
-        subject.id.clone(),
-        Some(subject.quality.clone()),
-    )];
+    // Lay out the DAG: the COMPLETE history of the judged node, not just the
+    // forward chain. The checker gives a node with no producing edge the grade
+    // ε (an original record), so an edge left out is loss left out. Walk
+    // backwards from the terminus through every recorded derivation, which
+    // covers the forward path and everything upstream of the subject.
+    let mut nodes = Vec::new();
     let mut edges = Vec::new();
-    for e in &path.edges {
-        let to = store.get(&e.to)?;
-        nodes.push(Node::trope(to.id.clone(), Some(to.quality.clone())));
-        edges.push(Edge {
-            id: e.id.clone(),
-            effect: e.effect.clone(),
-            inputs: vec![e.from.clone()],
-            output: e.to.clone(),
-            grade: e.grade.clone(),
-        });
+    let mut seen = vec![path.terminus.clone()];
+    let mut frontier = vec![path.terminus.clone()];
+    while let Some(at) = frontier.pop() {
+        let t = store.get(&at)?;
+        nodes.push(Node::trope(t.id.clone(), Some(t.quality.clone())));
+        let into = store.edges_into(&at)?;
+        // One producer per node is what the checker accepts. Two recorded
+        // derivations are refused here, by name, and never narrowed to one.
+        if into.len() > 1 {
+            return Err(PlanError::AmbiguousHistory {
+                node: at,
+                edges: into.into_iter().map(|e| e.id).collect(),
+            });
+        }
+        for e in into {
+            // `seen` also stops a malformed cyclic store from looping; the
+            // cycle's edges are still emitted and the checker rejects them.
+            if !seen.contains(&e.from) {
+                seen.push(e.from.clone());
+                frontier.push(e.from.clone());
+            }
+            edges.push(Edge {
+                id: e.id,
+                effect: e.effect,
+                inputs: vec![e.from],
+                output: e.to,
+                grade: e.grade,
+            });
+        }
+    }
+    // Discovered terminus-first; emit originals-first so the IR reads forwards.
+    nodes.reverse();
+    edges.reverse();
+
+    // The forward path must lie inside the history just laid out. If a store
+    // implementation's `paths_from` and `edges_into` disagree, say so.
+    if let Some(missing) = path
+        .edges
+        .iter()
+        .find(|p| !edges.iter().any(|e| e.id == p.id))
+    {
+        return Err(PlanError::Ir(format!(
+            "path edge '{}' is not among the recorded derivations of '{}'",
+            missing.id, path.terminus
+        )));
     }
 
     let document = Document {

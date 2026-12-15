@@ -210,37 +210,32 @@ fn parse_fate(v: &Json) -> Result<Fate, String> {
     Fate::from_json(v)
 }
 
+/// Decode a stored grade.
+///
+/// All six coordinates are REQUIRED, as the Trope IR schema requires them
+/// (`grade.required = [fate, bond, merge]`, `fate.required` = all four fields).
+/// An unstated coordinate is an error and is never read as `Present`, `Intact`
+/// or `Single`: those are the best values, and defaulting to them would credit
+/// a transformation with retention nobody declared.
 fn parse_grade(v: &Json) -> Result<Grade, String> {
     let f = v.get("fate").ok_or("grade missing 'fate'")?;
     let pick = |k: &str| -> Result<Fate, String> {
-        match f.get(k) {
-            Some(x) => parse_fate(x),
-            None => Ok(Fate::Present),
-        }
+        let x = f.get(k).ok_or_else(|| {
+            format!(
+                "grade missing 'fate.{}'; an unstated coordinate is not read as Present",
+                k
+            )
+        })?;
+        parse_fate(x).map_err(|e| format!("fate.{}: {}", k, e))
     };
-    let bond = match v
-        .get("bond")
-        .and_then(|b| b.get("k"))
-        .and_then(Json::as_str)
-    {
-        None | Some("Intact") => Bond::Intact,
-        Some("Withheld") => Bond::Withheld,
-        Some("Severed") => Bond::Severed,
-        Some(other) => return Err(format!("unknown or deceptive bond '{}'", other)),
-    };
-    let merge = match v.get("merge") {
-        None => Merge::Single,
-        Some(m) => match m.get("k").and_then(Json::as_str) {
-            Some("Single") | None => Merge::Single,
-            Some("Fused") => Merge::Fused(
-                m.get("tau")
-                    .and_then(Json::as_str)
-                    .ok_or("Fused merge missing required 'tau'")?
-                    .to_string(),
-            ),
-            Some(other) => return Err(format!("unknown or deceptive merge '{}'", other)),
-        },
-    };
+    let bond = Bond::from_json(
+        v.get("bond")
+            .ok_or("grade missing 'bond'; an unstated bond is not read as Intact")?,
+    )?;
+    let merge = Merge::from_json(
+        v.get("merge")
+            .ok_or("grade missing 'merge'; an unstated merge is not read as Single")?,
+    )?;
     Ok(Grade {
         quality: pick("quality")?,
         bearer: pick("bearer")?,
@@ -261,34 +256,47 @@ fn parse_edge(v: &Json) -> Result<StoreEdge, String> {
     })
 }
 
+/// Refuse any key outside `allowed`. A floor is a demand: a coordinate this
+/// loader skipped would leave the use-model weaker than it was declared, with
+/// nothing to show for it.
+fn only_keys(v: &Json, allowed: &[&str], what: &str) -> Result<(), String> {
+    match v {
+        Json::Obj(m) => match m.keys().find(|k| !allowed.contains(&k.as_str())) {
+            Some(k) => Err(format!(
+                "{} has unknown coordinate '{}' (expected: {})",
+                what,
+                k,
+                allowed.join(", ")
+            )),
+            None => Ok(()),
+        },
+        _ => Err(format!("{} must be an object", what)),
+    }
+}
+
 fn parse_use_model(v: &Json) -> Result<UseModelDef, String> {
     let floor_v = v.get("floor").ok_or("use_model missing 'floor'")?;
+    only_keys(floor_v, &["fate", "bond", "merge"], "floor")?;
     let mut floor = Floor::default();
     if let Some(f) = floor_v.get("fate") {
-        if let Some(x) = f.get("quality") {
-            floor.quality = Some(parse_fate(x)?);
-        }
-        if let Some(x) = f.get("bearer") {
-            floor.bearer = Some(parse_fate(x)?);
-        }
-        if let Some(x) = f.get("context") {
-            floor.context = Some(parse_fate(x)?);
-        }
-        if let Some(x) = f.get("record") {
-            floor.record = Some(parse_fate(x)?);
-        }
+        only_keys(f, &["quality", "bearer", "context", "record"], "floor.fate")?;
+        let pick = |k: &str| -> Result<Option<Fate>, String> {
+            f.get(k)
+                .map(|x| parse_fate(x).map_err(|e| format!("floor.fate.{}: {}", k, e)))
+                .transpose()
+        };
+        floor.quality = pick("quality")?;
+        floor.bearer = pick("bearer")?;
+        floor.context = pick("context")?;
+        floor.record = pick("record")?;
     }
-    if let Some(b) = floor_v
-        .get("bond")
-        .and_then(|b| b.get("k"))
-        .and_then(Json::as_str)
-    {
-        floor.bond = Some(match b {
-            "Intact" => Bond::Intact,
-            "Withheld" => Bond::Withheld,
-            "Severed" => Bond::Severed,
-            other => return Err(format!("unknown or deceptive bond in floor: '{}'", other)),
-        });
+    // Omitted means no demand. PRESENT means a demand, and one that cannot be
+    // read is an error rather than a silently weaker floor.
+    if let Some(b) = floor_v.get("bond") {
+        floor.bond = Some(Bond::from_json(b).map_err(|e| format!("floor.bond: {}", e))?);
+    }
+    if let Some(m) = floor_v.get("merge") {
+        floor.merge = Some(Merge::from_json(m).map_err(|e| format!("floor.merge: {}", e))?);
     }
     if floor.is_empty() {
         return Err("floor declares no demand; the schema requires at least one".into());

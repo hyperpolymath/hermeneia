@@ -245,6 +245,10 @@ pub trait StoreProvider {
     /// All maximal transformation paths leading out of `from`. The terminus is
     /// what the use-model judges; the destination is discovered, not supplied.
     fn paths_from(&self, from: &TropeId) -> Result<Vec<Path>>;
+    /// Every recorded transformation whose output is `to` — the particular's
+    /// own derivation. Empty means an original record. See
+    /// <<history-completeness>>.
+    fn edges_into(&self, to: &TropeId) -> Result<Vec<StoreEdge>>;
     /// Resolves a named use-model to its partial demand vector (the floor).
     fn use_model(&self, name: &str) -> Result<UseModel>;
 }
@@ -259,6 +263,42 @@ that as "no neighbours found".
 The seed corpus is the README's own worked example — de Man, "authentic
 language", `critical-paraphrase` — so that the documentation and the tests are
 one artefact and cannot drift apart.
+
+=== History completeness [[history-completeness]]
+
+The checker gives a node with no producing edge the grade ε: it is an original
+record. So the emitted DAG must contain *every* edge into the judged output,
+transitively. An edge left out is loss left out, and the error is always in the
+direction of licensing.
+
+The planner therefore walks backwards from the judged node through
+`edges_into` and emits the whole recorded history, not only the forward chain
+out of the subject. A subject that is itself derived carries its own derivation
+into the verdict.
+
+Two limits follow, and both refuse instead of guessing:
+
+* A particular with more than one recorded derivation is refused
+  (`AmbiguousHistory`). The checker accepts one producer per node, and choosing
+  one would hide the other's loss.
+* The JSONL store's edges have one input, so it cannot record a `fuse`. A
+  history that needs one cannot be stored here yet.
+
+=== Stored grades and floors are read strictly
+
+A stored grade must state all six coordinates, as the Trope IR schema requires
+(`grade.required`, `fate.required`). An unstated coordinate is a load error. It
+is never read as `Present`, `Intact` or `Single`, which are the best values.
+THEORY's "an absent coordinate imposes no demand" is about *floors*; neither
+THEORY nor this document said what absence means in a *grade*, so the schema's
+answer was taken. A delta outside the range this build holds (`u32`) is likewise
+a load error and is never wrapped; the wire format and the checker allow larger
+values.
+
+A floor may omit any coordinate, and omission means no demand. A coordinate the
+floor does name must be readable: an unknown key, a bond or merge with no kind,
+or a deceptive value fails the load. All six coordinates are read, `merge`
+included.
 
 === What Vocarium must eventually supply
 

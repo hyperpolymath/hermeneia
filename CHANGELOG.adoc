@@ -10,6 +10,23 @@ https://semver.org/spec/v2.0.0.html[Semantic Versioning].
 
 ==== Fixed
 
+* *Four defects that erred towards licensing (2026-12-15).* Each was found by
+reading, confirmed by a failing test, then fixed; the end-to-end tests run
+against `+tropecheck-rs+` at the pinned `+0dceab6+`.
+** A subject that was itself derived was emitted as a root, so its own
+derivation was not judged. The planner now emits the whole recorded history of
+the judged node, through the new `+StoreProvider::edges_into+`. A particular
+with two recorded derivations is refused (`+AmbiguousHistory+`).
+** `+Delta::from_json+` cast `+i64+` to `+u32+`, so 2^32 decoded as 0. Values
+past `+u32::MAX+` are now a load error.
+** A floor's `+merge+` demand was never read. It is now, and a floor coordinate
+that is named but unreadable (unknown key, no kind, deceptive value) fails the
+load.
+** An absent fate, bond or merge in a stored grade was read as `+Present+`,
+`+Intact+` or `+Single+`. Absence is now a load error, as the schema requires.
+`+docs/SPEC.adoc+` records the rule; the choice of error over worst-value is
+flagged for the owner.
+
 * *Three more places said Vocarium does not exist (2026-11-17).* What does not
 exist is the adapter to it (Vocarium's M2). `+ARCHITECTURE.adoc+` and
 `+docs/SPEC.adoc+` (two places) now say the adapter is missing, and the header
