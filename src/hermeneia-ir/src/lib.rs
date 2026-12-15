@@ -41,7 +41,15 @@ impl Delta {
     }
     pub fn from_json(v: &Json) -> Result<Delta, String> {
         match v {
-            Json::Num(n) if *n >= 0 => Ok(Delta::Q(*n as u32)),
+            // Checked, never `as`: a narrowing cast wraps, and 2^32 wrapping to
+            // 0 would turn the largest declared loss into no loss at all.
+            Json::Num(n) if *n >= 0 => u32::try_from(*n).map(Delta::Q).map_err(|_| {
+                format!(
+                    "delta {} is out of range (this build holds at most {})",
+                    n,
+                    u32::MAX
+                )
+            }),
             Json::Str(s) if s == "inf" => Ok(Delta::Inf),
             Json::Str(s) if s == "top" => Ok(Delta::Top),
             other => Err(format!("bad delta: {:?}", other)),
@@ -118,6 +126,19 @@ impl Bond {
         };
         Json::obj(vec![("k", Json::str(k))])
     }
+    /// Decode a bond. There is no default: a bond with no kind is an error.
+    pub fn from_json(v: &Json) -> Result<Bond, String> {
+        match v.get("k").and_then(Json::as_str) {
+            Some("Intact") => Ok(Bond::Intact),
+            Some("Withheld") => Ok(Bond::Withheld),
+            Some("Severed") => Ok(Bond::Severed),
+            Some("Misbound") => {
+                Err("deceptive bond 'Misbound' is excluded under the prevent profile".into())
+            }
+            Some(other) => Err(format!("unknown bond kind '{}'", other)),
+            None => Err("bond missing 'k'".into()),
+        }
+    }
 }
 
 /// Merge. A `Fused` merge carries a REQUIRED provenance tag τ — an untagged
@@ -136,6 +157,22 @@ impl Merge {
                 ("k", Json::str("Fused")),
                 ("tau", Json::str(tau.clone())),
             ]),
+        }
+    }
+    /// Decode a merge. There is no default: a merge with no kind is an error,
+    /// and `Fused` requires a non-empty provenance tag.
+    pub fn from_json(v: &Json) -> Result<Merge, String> {
+        match v.get("k").and_then(Json::as_str) {
+            Some("Single") => Ok(Merge::Single),
+            Some("Fused") => match v.get("tau").and_then(Json::as_str) {
+                Some(tau) if !tau.is_empty() => Ok(Merge::Fused(tau.to_string())),
+                _ => Err("Fused merge missing required 'tau'".into()),
+            },
+            Some("Conflated") => {
+                Err("deceptive merge 'Conflated' is excluded under the prevent profile".into())
+            }
+            Some(other) => Err(format!("unknown merge kind '{}'", other)),
+            None => Err("merge missing 'k'".into()),
         }
     }
 }
@@ -495,5 +532,21 @@ mod tests {
         let f = Fate::Attenuated(Delta::Top);
         let back = Fate::from_json(&f.to_json()).unwrap();
         assert_eq!(f, back);
+    }
+
+    /// Defect 2. A delta is a natural number on the wire, but `Delta::Q` holds
+    /// a u32. A value past u32::MAX must be refused, never wrapped: 2^32
+    /// wrapping to 0 turns the largest declared loss into no loss at all.
+    #[test]
+    fn delta_past_u32_is_rejected_not_wrapped() {
+        for n in [1i64 << 32, (1i64 << 32) + 6, i64::MAX] {
+            let got = Delta::from_json(&Json::Num(n));
+            assert!(got.is_err(), "delta {} decoded as {:?}", n, got);
+        }
+        // The boundary itself is in range and must still decode exactly.
+        assert_eq!(
+            Delta::from_json(&Json::Num(u32::MAX as i64)),
+            Ok(Delta::Q(u32::MAX))
+        );
     }
 }
