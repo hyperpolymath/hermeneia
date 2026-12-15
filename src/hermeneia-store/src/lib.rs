@@ -602,4 +602,152 @@ mod tests {
             );
         }
     }
+
+    // ───────────── two-source fuse edges ─────────────
+
+    fn fuse_line(sources: &str, merge: &str) -> String {
+        format!(
+            r#"{{"kind":"edge","id":"e_fuse","effect":"fuse",{},"grade":{{{},"bond":{{"k":"Intact"}},"merge":{}}}}}"#,
+            sources, FULL_FATE, merge
+        )
+    }
+
+    const FUSED: &str = r#"{"k":"Fused","tau":"average-of-two"}"#;
+
+    fn refusal(line: &str) -> String {
+        match JsonlStore::load(line) {
+            Err(StoreError::Malformed { msg, .. }) => msg,
+            other => panic!("expected Malformed for {}, got {:?}", line, other),
+        }
+    }
+
+    /// A fuse is recorded with `inputs` (two distinct sources) and `output`,
+    /// the spelling Vocarium's store and the Trope IR both use.
+    #[test]
+    fn a_two_source_fuse_loads_and_keeps_both_sources_and_its_tau() {
+        let s = JsonlStore::load(&fuse_line(r#""inputs":["a","b"],"output":"ab""#, FUSED))
+            .expect("a well-formed fuse must load");
+        assert_eq!(s.edges.len(), 1);
+        let e = &s.edges[0];
+        assert_eq!(e.effect, "fuse");
+        assert_eq!(e.to, "ab");
+        assert_eq!(e.grade.merge, Merge::Fused("average-of-two".into()));
+    }
+
+    /// The `from`/`to` spelling of a single-source edge still loads, and so
+    /// does the same edge spelt `inputs`/`output`.
+    #[test]
+    fn a_single_source_edge_loads_in_either_spelling() {
+        let grade = format!(
+            r#""grade":{{{},"bond":{{"k":"Intact"}},"merge":{{"k":"Single"}}}}"#,
+            FULL_FATE
+        );
+        for ends in [r#""from":"a","to":"b""#, r#""inputs":["a"],"output":"b""#] {
+            let line = format!(
+                r#"{{"kind":"edge","id":"e","effect":"attenuate",{},{}}}"#,
+                ends, grade
+            );
+            let s = JsonlStore::load(&line).unwrap_or_else(|e| panic!("{}: {}", ends, e));
+            assert_eq!(s.edges[0].to, "b", "{}", ends);
+        }
+    }
+
+    #[test]
+    fn a_fuse_with_fewer_than_two_sources_is_refused() {
+        for sources in [
+            r#""inputs":["a"],"output":"ab""#,
+            r#""inputs":[],"output":"ab""#,
+            // `from` names one source, so it cannot spell a fuse.
+            r#""from":"a","to":"ab""#,
+        ] {
+            let msg = refusal(&fuse_line(sources, FUSED));
+            assert!(msg.contains("fuse-arity"), "{}: {}", sources, msg);
+            assert!(msg.contains("e_fuse"), "{}", msg);
+        }
+    }
+
+    #[test]
+    fn a_fuse_with_more_than_two_sources_is_refused() {
+        let msg = refusal(&fuse_line(
+            r#""inputs":["a","b","c"],"output":"abc""#,
+            FUSED,
+        ));
+        assert!(msg.contains("fuse-arity"), "{}", msg);
+        assert!(msg.contains("got 3"), "{}", msg);
+    }
+
+    #[test]
+    fn a_fuse_of_one_source_twice_is_refused() {
+        let msg = refusal(&fuse_line(r#""inputs":["a","a"],"output":"aa""#, FUSED));
+        assert!(msg.contains("fuse-duplicate-source"), "{}", msg);
+    }
+
+    #[test]
+    fn a_fuse_without_a_fused_merge_is_refused() {
+        let msg = refusal(&fuse_line(
+            r#""inputs":["a","b"],"output":"ab""#,
+            r#"{"k":"Single"}"#,
+        ));
+        assert!(msg.contains("fuse-needs-fused-merge"), "{}", msg);
+    }
+
+    #[test]
+    fn a_fuse_with_an_empty_or_absent_tau_is_refused() {
+        for merge in [r#"{"k":"Fused","tau":""}"#, r#"{"k":"Fused"}"#] {
+            let msg = refusal(&fuse_line(r#""inputs":["a","b"],"output":"ab""#, merge));
+            assert!(msg.contains("fused-merge-needs-tau"), "{}: {}", merge, msg);
+        }
+    }
+
+    /// The other side of the same rule: every effect but fuse has one source.
+    #[test]
+    fn a_non_fuse_edge_with_two_sources_is_refused() {
+        let line = format!(
+            r#"{{"kind":"edge","id":"e","effect":"attenuate","inputs":["a","b"],"output":"c","grade":{{{},"bond":{{"k":"Intact"}},"merge":{{"k":"Single"}}}}}}"#,
+            FULL_FATE
+        );
+        assert!(refusal(&line).contains("single-source-arity"));
+    }
+
+    /// One spelling per edge. A record that states its ends twice, or half in
+    /// each spelling, is refused; neither statement is preferred.
+    #[test]
+    fn mixed_or_missing_edge_ends_are_refused() {
+        for ends in [
+            r#""from":"a","inputs":["a","b"],"output":"ab""#,
+            r#""inputs":["a","b"],"to":"ab""#,
+            r#""inputs":["a","b"],"output":"ab","to":"ab""#,
+            r#""inputs":["a","b"]"#,
+            r#""output":"ab""#,
+            r#""inputs":"a","output":"ab""#,
+            r#""inputs":["a",7],"output":"ab""#,
+        ] {
+            let msg = refusal(&fuse_line(ends, FUSED));
+            assert!(msg.contains("edge-ends"), "{}: {}", ends, msg);
+        }
+    }
+
+    /// A fuse is reachable forwards from either of its sources and appears
+    /// once among the derivations of its output.
+    #[test]
+    fn a_fuse_is_on_the_path_from_each_source() {
+        let src = [
+            r#"{"kind":"trope","id":"a","quality":"qa","bearer":"b","context":"c","record":"r"}"#
+                .to_string(),
+            r#"{"kind":"trope","id":"b","quality":"qb","bearer":"b","context":"c","record":"r"}"#
+                .to_string(),
+            r#"{"kind":"trope","id":"ab","quality":"qab","bearer":"b","context":"c","record":"r"}"#
+                .to_string(),
+            fuse_line(r#""inputs":["a","b"],"output":"ab""#, FUSED),
+        ]
+        .join("\n");
+        let s = JsonlStore::load(&src).unwrap();
+        for from in ["a", "b"] {
+            let paths = s.paths_from(from).unwrap();
+            assert_eq!(paths.len(), 1, "from {}", from);
+            assert_eq!(paths[0].terminus, "ab");
+            assert_eq!(paths[0].edges[0].id, "e_fuse");
+        }
+        assert_eq!(s.edges_into("ab").unwrap().len(), 1);
+    }
 }

@@ -399,4 +399,73 @@ mod tests {
             Some("Single")
         );
     }
+
+    /// Two originals fused into one particular, then one further step.
+    const FUSED_HISTORY: &str = r#"
+{"kind":"trope","id":"t_s1","quality":"station one","bearer":"b","context":"c","record":"r"}
+{"kind":"trope","id":"t_s2","quality":"station two","bearer":"b","context":"c","record":"r"}
+{"kind":"trope","id":"t_avg","quality":"average","bearer":"b","context":"c","record":"r"}
+{"kind":"trope","id":"t_note","quality":"note","bearer":"b","context":"c","record":"r"}
+{"kind":"edge","id":"e_fuse","effect":"fuse","inputs":["t_s1","t_s2"],"output":"t_avg","grade":{"fate":{"quality":{"k":"Present"},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Fused","tau":"average-of-two"}}}
+{"kind":"edge","id":"e_note","effect":"attenuate","from":"t_avg","to":"t_note","grade":{"fate":{"quality":{"k":"Attenuated","delta":1},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Single"}}}
+{"kind":"use_model","name":"unmerged","floor":{"merge":{"k":"Single"}}}
+"#;
+
+    /// A stored fuse is emitted as a `fuse` edge with both inputs, in the
+    /// stored order, and a Fused merge with its tau; both sources are nodes.
+    /// It is emitted whichever source the query starts from, and also when the
+    /// subject is downstream of it.
+    #[test]
+    fn a_stored_fuse_is_emitted_with_both_inputs_and_its_tau() {
+        let store = JsonlStore::load(FUSED_HISTORY).unwrap();
+        for subject in ["station one", "station two", "average"] {
+            let q = parse(&format!(
+                "invoke \"{}\" under use_model \"unmerged\" show verdict",
+                subject
+            ))
+            .unwrap();
+            let p = plan(&store, &q).unwrap_or_else(|e| panic!("{}: {}", subject, e));
+            assert_eq!(p.terminus, "t_note", "{}", subject);
+            let fuse = p
+                .document
+                .edges
+                .iter()
+                .find(|e| e.id == "e_fuse")
+                .unwrap_or_else(|| panic!("{}: the fuse was not emitted", subject));
+            assert_eq!(fuse.effect, "fuse");
+            assert_eq!(fuse.inputs, vec!["t_s1".to_string(), "t_s2".to_string()]);
+            assert_eq!(fuse.output, "t_avg");
+            assert_eq!(
+                fuse.grade.merge,
+                hermeneia_ir::Merge::Fused("average-of-two".into())
+            );
+            let mut nodes: Vec<&str> = p.document.nodes.iter().map(|n| n.id.as_str()).collect();
+            nodes.sort_unstable();
+            assert_eq!(nodes, ["t_avg", "t_note", "t_s1", "t_s2"], "{}", subject);
+            assert_eq!(p.document.edges.len(), 2, "{}", subject);
+            assert!(p.document.validate().is_ok());
+        }
+    }
+
+    /// Two fuses sharing a source: the shared source is one node, not two.
+    #[test]
+    fn a_source_shared_by_two_fuses_is_emitted_once() {
+        let src = r#"
+{"kind":"trope","id":"a","quality":"qa","bearer":"b","context":"c","record":"r"}
+{"kind":"trope","id":"b","quality":"qb","bearer":"b","context":"c","record":"r"}
+{"kind":"trope","id":"ab","quality":"qab","bearer":"b","context":"c","record":"r"}
+{"kind":"trope","id":"aab","quality":"qaab","bearer":"b","context":"c","record":"r"}
+{"kind":"edge","id":"f1","effect":"fuse","inputs":["a","b"],"output":"ab","grade":{"fate":{"quality":{"k":"Present"},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Fused","tau":"t1"}}}
+{"kind":"edge","id":"f2","effect":"fuse","inputs":["a","ab"],"output":"aab","grade":{"fate":{"quality":{"k":"Present"},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Fused","tau":"t2"}}}
+{"kind":"use_model","name":"u","floor":{"merge":{"k":"Single"}}}
+"#;
+        let store = JsonlStore::load(src).unwrap();
+        let q = parse("invoke \"qb\" under use_model \"u\" show verdict").unwrap();
+        let p = plan(&store, &q).expect("should plan");
+        let mut nodes: Vec<&str> = p.document.nodes.iter().map(|n| n.id.as_str()).collect();
+        nodes.sort_unstable();
+        assert_eq!(nodes, ["a", "aab", "ab", "b"]);
+        assert_eq!(p.document.edges.len(), 2);
+        assert!(p.document.validate().is_ok());
+    }
 }
