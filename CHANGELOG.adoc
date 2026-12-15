@@ -10,6 +10,27 @@ https://semver.org/spec/v2.0.0.html[Semantic Versioning].
 
 ==== Fixed
 
+* *A `+Fused+` merge on a single-source edge was sent to the checker
+(2026-12-15).* trope-checker now ties the merge kind to the effect: only a fuse
+carries `+Fused+`, and a fuse takes two distinct inputs (its pull requests 141
+and 142). A stored edge here has one source, so a `+Fused+` merge on it cannot be
+true. The store accepted it and the emitted IR drew `+validation-fault+` from
+the checker at trope-checker `+main+`; at the old pin the checker judged it.
+The loader now refuses it, naming the edge, and `+Document::validate+` mirrors
+both rules. The end-to-end test `+a_merge_demand_is_enforced+` built such an
+edge to show the checker enforcing a merge floor; it is replaced by
+`+a_fused_merge_on_a_single_source_edge_is_refused+`. No end-to-end test here
+now shows a merge floor failing, because this store cannot express a fuse; that
+a merge demand reaches the emitted floor is still tested in `+hermeneia-core+`.
+Whether the store should gain two-source fuse edges is flagged for the owner.
+
+* *Stack coherence: the checker pin (2026-12-15).* The slice workflow pins
+trope-checker at `+a964ea7+` (was `+0dceab6+`), the commit vocarium moves to in
+its own pull request. The new pin carries the loss addition overflow fix (pull
+request 135) and the stricter decoder and schema (141, 142). Run locally at the
+new pin: 50 unit tests and 11 end-to-end slice tests pass, and the workflow's
+conformance step agrees on all 20 fixtures.
+
 * *Four defects that erred towards licensing (2026-12-15).* Each was found by
 reading, confirmed by a failing test, then fixed; the end-to-end tests run
 against `+tropecheck-rs+` at the pinned `+0dceab6+`.

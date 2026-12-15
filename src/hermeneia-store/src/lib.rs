@@ -246,13 +246,25 @@ fn parse_grade(v: &Json) -> Result<Grade, String> {
     })
 }
 
+/// Only a fuse blends, so only a fuse carries a `Fused` merge (the IR schema
+/// ties the merge kind to the effect). A stored edge has one source, so a
+/// `Fused` merge on any other effect cannot be true and is refused here.
 fn parse_edge(v: &Json) -> Result<StoreEdge, String> {
+    let id = field(v, "id")?.to_string();
+    let effect = field(v, "effect")?.to_string();
+    let grade = parse_grade(v.get("grade").ok_or("edge missing 'grade'")?)?;
+    if effect != "fuse" && matches!(grade.merge, Merge::Fused(_)) {
+        return Err(format!(
+            "edge '{}': a Fused merge needs a fuse; effect '{}' blends nothing",
+            id, effect
+        ));
+    }
     Ok(StoreEdge {
-        id: field(v, "id")?.to_string(),
-        effect: field(v, "effect")?.to_string(),
+        id,
+        effect,
         from: field(v, "from")?.to_string(),
         to: field(v, "to")?.to_string(),
-        grade: parse_grade(v.get("grade").ok_or("edge missing 'grade'")?)?,
+        grade,
     })
 }
 
@@ -466,6 +478,30 @@ mod tests {
             r#"{{"kind":"edge","id":"e","effect":"attenuate","from":"a","to":"b","grade":{{{}}}}}"#,
             grade_body
         )
+    }
+
+    /// Only a fuse blends: a single-source edge that declares `Fused` fails
+    /// the load, and the same edge declaring `Single` loads.
+    #[test]
+    fn a_fused_merge_on_a_single_source_edge_fails_the_load() {
+        let fused = edge_line(&format!(
+            r#"{},"bond":{{"k":"Intact"}},"merge":{{"k":"Fused","tau":"t"}}"#,
+            FULL_FATE
+        ));
+        match JsonlStore::load(&fused) {
+            Err(StoreError::Malformed { msg, .. }) => {
+                assert!(msg.contains("Fused"), "{}", msg)
+            }
+            other => panic!("expected Malformed, got {:?}", other),
+        }
+        let single = edge_line(&format!(
+            r#"{},"bond":{{"k":"Intact"}},"merge":{{"k":"Single"}}"#,
+            FULL_FATE
+        ));
+        assert!(!matches!(
+            JsonlStore::load(&single),
+            Err(StoreError::Malformed { .. })
+        ));
     }
 
     /// Defect 2, at the seam where it bites: a stored grade whose delta does

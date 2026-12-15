@@ -402,8 +402,9 @@ impl Document {
     /// surfacing downstream as a `validation-fault` exit from the checker.
     ///
     /// Read from the schema's conditional `allOf`: `fuse` takes EXACTLY two
-    /// inputs and a `Fused` merge with a τ tag; every other effect takes
-    /// EXACTLY one. `edge.inputs` has `maxItems: 2` globally.
+    /// DISTINCT inputs and a `Fused` merge with a τ tag; every other effect
+    /// takes EXACTLY one and a `Single` merge. `edge.inputs` has `maxItems: 2`
+    /// globally.
     pub fn validate(&self) -> Result<(), String> {
         if self.nodes.is_empty() {
             return Err("IR has no nodes".into());
@@ -433,10 +434,21 @@ impl Document {
                         e.id
                     ));
                 }
+                if e.inputs[0] == e.inputs[1] {
+                    return Err(format!(
+                        "edge '{}': fuse requires two distinct inputs",
+                        e.id
+                    ));
+                }
             } else if n != 1 {
                 return Err(format!(
                     "edge '{}': effect '{}' requires exactly 1 input, got {}",
                     e.id, e.effect, n
+                ));
+            } else if e.grade.merge != Merge::Single {
+                return Err(format!(
+                    "edge '{}': only fuse may carry a Fused merge; effect '{}' requires Single",
+                    e.id, e.effect
                 ));
             }
             for i in &e.inputs {
@@ -512,6 +524,22 @@ mod tests {
         d.edges[0].effect = "fuse".into();
         d.edges[0].inputs = vec!["a".into(), "b".into()];
         assert!(d.validate().unwrap_err().contains("Fused merge"));
+    }
+
+    #[test]
+    fn rejects_a_fuse_of_one_node_twice() {
+        let mut d = doc();
+        d.edges[0].effect = "fuse".into();
+        d.edges[0].inputs = vec!["a".into(), "a".into()];
+        d.edges[0].grade.merge = Merge::Fused("t".into());
+        assert!(d.validate().unwrap_err().contains("distinct"));
+    }
+
+    #[test]
+    fn rejects_fused_on_a_non_fuse_edge() {
+        let mut d = doc();
+        d.edges[0].grade.merge = Merge::Fused("t".into());
+        assert!(d.validate().unwrap_err().contains("only fuse"));
     }
 
     #[test]

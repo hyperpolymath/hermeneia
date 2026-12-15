@@ -34,7 +34,7 @@ jobs:
           repository: hyperpolymath/trope-checker
           # One checker commit across the stack: haec and vocarium pin the same
           # one. Until 2026-11-17 this step tracked the default branch.
-          ref: 0dceab68459d46b2cda22137c261023223c30e9a # main @ 2026-11-16
+          ref: a964ea7bda051e6657016bb6a8ee83d8f7dfa5f5 # main @ 2026-12-15
           path: .trope-checker
           persist-credentials: false
 

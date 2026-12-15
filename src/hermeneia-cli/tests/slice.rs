@@ -295,11 +295,13 @@ fn a_delta_past_u32_is_refused_not_licensed() {
     assert!(r.stderr.contains("delta"), "{}", r.stderr);
 }
 
-/// Defect 3, against the reference semantics. The path carries a labelled
-/// merge; the use demands an unmerged particular. Lose the demand and the
-/// verdict flips to p-sufficient.
+/// Defect 3, after trope-checker tied the merge kind to the effect. Only a
+/// fuse blends, and this store's edges have one source, so a stored `Fused`
+/// merge cannot be true. It must be refused here, not sent to the checker.
+/// (That a merge demand reaches the emitted floor is tested in hermeneia-core;
+/// that the checker enforces it is trope-checker's `fuse-needs-single` case.)
 #[test]
-fn a_merge_demand_is_enforced() {
+fn a_fused_merge_on_a_single_source_edge_is_refused() {
     let lines = [
         trope("t_a", "a"),
         trope("t_b", "b"),
@@ -314,11 +316,12 @@ fn a_merge_demand_is_enforced() {
     ];
     let r = query_store("merge", &lines, "a", "unmerged");
     assert_eq!(
-        r.code, 1,
-        "expected p-insufficient on the merge coordinate\n{}{}",
+        r.code, 2,
+        "expected a hermeneia-side refusal\n{}{}",
         r.stdout, r.stderr
     );
-    assert!(r.stdout.contains("merge"), "{}", r.stdout);
+    assert!(r.stderr.contains("Fused"), "{}", r.stderr);
+    assert!(!r.stderr.contains("checker fault"), "{}", r.stderr);
 }
 
 /// Defect 4, end to end. The grade does not state its quality fate. Read as
