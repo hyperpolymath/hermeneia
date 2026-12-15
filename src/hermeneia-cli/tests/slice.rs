@@ -190,3 +190,156 @@ fn missing_checker_exits_three_with_instructions() {
     assert_eq!(r.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&r.stderr).contains("no tropecheck executable found"));
 }
+
+// ───────────── soundness: defects that erred towards accepting ─────────────
+
+const FULL: &str = r#""bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}"#;
+
+fn trope(id: &str, quality: &str) -> String {
+    format!(
+        r#"{{"kind":"trope","id":"{}","quality":"{}","bearer":"b","context":"c","record":"r"}}"#,
+        id, quality
+    )
+}
+
+fn edge(id: &str, from: &str, to: &str, quality: &str, merge: &str) -> String {
+    format!(
+        r#"{{"kind":"edge","id":"{}","effect":"attenuate","from":"{}","to":"{}","grade":{{"fate":{{"quality":{},{}}},"bond":{{"k":"Intact"}},"merge":{}}}}}"#,
+        id, from, to, quality, FULL, merge
+    )
+}
+
+/// Write a store to a file of its own and query it against the real checker.
+fn query_store(name: &str, lines: &[String], subject: &str, use_model: &str) -> Run {
+    let tc = checker();
+    let path = std::env::temp_dir().join(format!(
+        "hermeneia-slice-{}-{}.jsonl",
+        std::process::id(),
+        name
+    ));
+    std::fs::write(&path, lines.join("\n")).expect("write store");
+    let src = format!(
+        "invoke \"{}\" under use_model \"{}\" show verdict",
+        subject, use_model
+    );
+    let r = run(&[
+        "query",
+        "--checker",
+        tc.to_str().unwrap(),
+        "--store",
+        path.to_str().unwrap(),
+        "-e",
+        &src,
+    ]);
+    let _ = std::fs::remove_file(&path);
+    r
+}
+
+/// Defect 1, against the reference semantics. The subject is itself derived
+/// with a quality loss of 5; one further step loses 1. Total 6 against a floor
+/// of 3 is p-insufficient. Judged as a root, the subject would show a loss of
+/// 1 and be licensed.
+#[test]
+fn a_derived_subject_is_judged_with_its_whole_history() {
+    let lines = [
+        trope("t_origin", "origin"),
+        trope("t_mid", "mid"),
+        trope("t_end", "end"),
+        edge(
+            "e_lossy_ancestor",
+            "t_origin",
+            "t_mid",
+            r#"{"k":"Attenuated","delta":5}"#,
+            r#"{"k":"Single"}"#,
+        ),
+        edge(
+            "e_forward",
+            "t_mid",
+            "t_end",
+            r#"{"k":"Attenuated","delta":1}"#,
+            r#"{"k":"Single"}"#,
+        ),
+        r#"{"kind":"use_model","name":"strict","floor":{"fate":{"quality":{"k":"Attenuated","delta":3}}}}"#.to_string(),
+    ];
+    let r = query_store("history", &lines, "mid", "strict");
+    assert_eq!(
+        r.code, 1,
+        "expected p-insufficient: the subject's own derivation lost 5\n{}{}",
+        r.stdout, r.stderr
+    );
+    assert!(r.stdout.contains("e_lossy_ancestor"), "{}", r.stdout);
+}
+
+/// Defect 2, end to end. A declared loss of 2^32 is the largest loss in the
+/// store. Wrapped to 0 it would be licensed under any finite floor.
+#[test]
+fn a_delta_past_u32_is_refused_not_licensed() {
+    let lines = [
+        trope("t_a", "a"),
+        trope("t_b", "b"),
+        edge(
+            "e",
+            "t_a",
+            "t_b",
+            r#"{"k":"Attenuated","delta":4294967296}"#,
+            r#"{"k":"Single"}"#,
+        ),
+        r#"{"kind":"use_model","name":"strict","floor":{"fate":{"quality":{"k":"Attenuated","delta":3}}}}"#.to_string(),
+    ];
+    let r = query_store("delta", &lines, "a", "strict");
+    assert_eq!(
+        r.code, 2,
+        "expected a hermeneia-side refusal\n{}{}",
+        r.stdout, r.stderr
+    );
+    assert!(r.stderr.contains("delta"), "{}", r.stderr);
+}
+
+/// Defect 3, against the reference semantics. The path carries a labelled
+/// merge; the use demands an unmerged particular. Lose the demand and the
+/// verdict flips to p-sufficient.
+#[test]
+fn a_merge_demand_is_enforced() {
+    let lines = [
+        trope("t_a", "a"),
+        trope("t_b", "b"),
+        edge(
+            "e_merge",
+            "t_a",
+            "t_b",
+            r#"{"k":"Present"}"#,
+            r#"{"k":"Fused","tau":"t"}"#,
+        ),
+        r#"{"kind":"use_model","name":"unmerged","floor":{"fate":{"quality":{"k":"Attenuated","delta":3}},"merge":{"k":"Single"}}}"#.to_string(),
+    ];
+    let r = query_store("merge", &lines, "a", "unmerged");
+    assert_eq!(
+        r.code, 1,
+        "expected p-insufficient on the merge coordinate\n{}{}",
+        r.stdout, r.stderr
+    );
+    assert!(r.stdout.contains("merge"), "{}", r.stdout);
+}
+
+/// Defect 4, end to end. The grade does not state its quality fate. Read as
+/// `Present` it is licensed under any floor; it must be refused instead.
+#[test]
+fn an_unstated_grade_coordinate_is_refused_not_licensed() {
+    let lines = [
+        trope("t_a", "a"),
+        trope("t_b", "b"),
+        format!(
+            r#"{{"kind":"edge","id":"e","effect":"attenuate","from":"t_a","to":"t_b","grade":{{"fate":{{{}}},"bond":{{"k":"Intact"}},"merge":{{"k":"Single"}}}}}}"#,
+            FULL
+        ),
+        r#"{"kind":"use_model","name":"strict","floor":{"fate":{"quality":{"k":"Present"}}}}"#
+            .to_string(),
+    ];
+    let r = query_store("absent", &lines, "a", "strict");
+    assert_eq!(
+        r.code, 2,
+        "expected a hermeneia-side refusal\n{}{}",
+        r.stdout, r.stderr
+    );
+    assert!(r.stderr.contains("quality"), "{}", r.stderr);
+}

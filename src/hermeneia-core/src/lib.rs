@@ -30,6 +30,13 @@ pub enum PlanError {
         subject: String,
         count: usize,
     },
+    /// A particular in the judged history has more than one recorded
+    /// derivation. The checker allows a node exactly one producing edge, and
+    /// choosing one here would hide the other's loss.
+    AmbiguousHistory {
+        node: String,
+        edges: Vec<String>,
+    },
     /// The emitted IR failed the structural checks.
     Ir(String),
     /// Asked to show something this build cannot honestly produce.
@@ -58,6 +65,14 @@ impl fmt::Display for PlanError {
                 "\"{}\" has {} candidate paths; choosing between them is `intervoke`, \
                  which is not implemented in this build",
                 subject, count
+            ),
+            PlanError::AmbiguousHistory { node, edges } => write!(
+                f,
+                "\"{}\" has {} recorded derivations ({}); a history with more than one \
+                 producer for a particular cannot be judged, and none is chosen for you",
+                node,
+                edges.len(),
+                edges.join(", ")
             ),
             PlanError::Ir(m) => write!(f, "emitted IR is invalid: {}", m),
             PlanError::CannotShow(s, why) => write!(f, "cannot show `{}`: {}", s.as_str(), why),
@@ -93,8 +108,8 @@ pub fn plan<S: StoreProvider>(store: &S, query: &Query) -> Result<Plan, PlanErro
 /// `invoke` — call a particular into a declared use.
 ///
 /// Resolve the subject, resolve the use-model to a floor, take the recorded
-/// transformation path, and lay it out as a DAG whose output node is the
-/// path's terminus. The verdict is then `floor ⊑ acc(terminus)`, computed by
+/// transformation path, and lay out the whole recorded history of the path's
+/// terminus as a DAG whose output node is that terminus. The verdict is then `floor ⊑ acc(terminus)`, computed by
 /// the checker.
 fn plan_invoke<S: StoreProvider>(store: &S, q: &Invoke) -> Result<Plan, PlanError> {
     // `show loss` needs the per-dimension residue vector, which the checker CLI
@@ -140,23 +155,58 @@ fn plan_invoke<S: StoreProvider>(store: &S, q: &Invoke) -> Result<Plan, PlanErro
         }
     };
 
-    // Lay out the DAG. Every node on the path becomes a Trope node; every
-    // recorded transformation becomes an edge carrying its declared grade.
-    let mut nodes = vec![Node::trope(
-        subject.id.clone(),
-        Some(subject.quality.clone()),
-    )];
+    // Lay out the DAG: the COMPLETE history of the judged node, not just the
+    // forward chain. The checker gives a node with no producing edge the grade
+    // ε (an original record), so an edge left out is loss left out. Walk
+    // backwards from the terminus through every recorded derivation, which
+    // covers the forward path and everything upstream of the subject.
+    let mut nodes = Vec::new();
     let mut edges = Vec::new();
-    for e in &path.edges {
-        let to = store.get(&e.to)?;
-        nodes.push(Node::trope(to.id.clone(), Some(to.quality.clone())));
-        edges.push(Edge {
-            id: e.id.clone(),
-            effect: e.effect.clone(),
-            inputs: vec![e.from.clone()],
-            output: e.to.clone(),
-            grade: e.grade.clone(),
-        });
+    let mut seen = vec![path.terminus.clone()];
+    let mut frontier = vec![path.terminus.clone()];
+    while let Some(at) = frontier.pop() {
+        let t = store.get(&at)?;
+        nodes.push(Node::trope(t.id.clone(), Some(t.quality.clone())));
+        let into = store.edges_into(&at)?;
+        // One producer per node is what the checker accepts. Two recorded
+        // derivations are refused here, by name, and never narrowed to one.
+        if into.len() > 1 {
+            return Err(PlanError::AmbiguousHistory {
+                node: at,
+                edges: into.into_iter().map(|e| e.id).collect(),
+            });
+        }
+        for e in into {
+            // `seen` also stops a malformed cyclic store from looping; the
+            // cycle's edges are still emitted and the checker rejects them.
+            if !seen.contains(&e.from) {
+                seen.push(e.from.clone());
+                frontier.push(e.from.clone());
+            }
+            edges.push(Edge {
+                id: e.id,
+                effect: e.effect,
+                inputs: vec![e.from],
+                output: e.to,
+                grade: e.grade,
+            });
+        }
+    }
+    // Discovered terminus-first; emit originals-first so the IR reads forwards.
+    nodes.reverse();
+    edges.reverse();
+
+    // The forward path must lie inside the history just laid out. If a store
+    // implementation's `paths_from` and `edges_into` disagree, say so.
+    if let Some(missing) = path
+        .edges
+        .iter()
+        .find(|p| !edges.iter().any(|e| e.id == p.id))
+    {
+        return Err(PlanError::Ir(format!(
+            "path edge '{}' is not among the recorded derivations of '{}'",
+            missing.id, path.terminus
+        )));
     }
 
     let document = Document {
@@ -264,5 +314,89 @@ mod tests {
             parse("invoke \"real language\" under use_model \"critical-paraphrase\" show verdict")
                 .unwrap();
         assert!(matches!(plan(&store, &q), Err(PlanError::NoPath(_))));
+    }
+
+    /// A three-step history: an original, a lossy derivation of it (the
+    /// subject), and a further derivation (the terminus that gets judged).
+    const DERIVED_SUBJECT: &str = r#"
+{"kind":"trope","id":"t_origin","quality":"origin","bearer":"b","context":"c","record":"r"}
+{"kind":"trope","id":"t_mid","quality":"mid","bearer":"b","context":"c","record":"r"}
+{"kind":"trope","id":"t_end","quality":"end","bearer":"b","context":"c","record":"r"}
+{"kind":"edge","id":"e_lossy_ancestor","effect":"attenuate","from":"t_origin","to":"t_mid","grade":{"fate":{"quality":{"k":"Attenuated","delta":5},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Single"}}}
+{"kind":"edge","id":"e_forward","effect":"attenuate","from":"t_mid","to":"t_end","grade":{"fate":{"quality":{"k":"Attenuated","delta":1},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Single"}}}
+{"kind":"use_model","name":"strict","floor":{"fate":{"quality":{"k":"Attenuated","delta":3}}}}
+"#;
+
+    /// Defect 1. The checker treats a node with no producing edge as an
+    /// original record with grade ε. So the emitted DAG must carry EVERY edge
+    /// into the judged output, transitively — leave out the subject's own
+    /// derivation and the subject is judged as if it had lost nothing.
+    #[test]
+    fn history_of_a_derived_subject_is_emitted_whole() {
+        let store = JsonlStore::load(DERIVED_SUBJECT).unwrap();
+        let q = parse("invoke \"mid\" under use_model \"strict\" show verdict").unwrap();
+        let p = plan(&store, &q).expect("should plan");
+        assert_eq!(p.terminus, "t_end");
+
+        let ids: Vec<&str> = p.document.edges.iter().map(|e| e.id.as_str()).collect();
+        assert!(
+            ids.contains(&"e_lossy_ancestor"),
+            "the edge INTO the subject is missing, so the subject is judged as a root: {:?}",
+            ids
+        );
+        assert!(ids.contains(&"e_forward"), "{:?}", ids);
+
+        // Stated generally: every stored edge into any emitted node is emitted.
+        for n in &p.document.nodes {
+            for stored in store.edges_into(&n.id).unwrap() {
+                assert!(
+                    ids.contains(&stored.id.as_str()),
+                    "node {} is emitted without its producing edge {}",
+                    n.id,
+                    stored.id
+                );
+            }
+        }
+        assert!(p.document.validate().is_ok());
+    }
+
+    /// Two recorded derivations of one node cannot be laid out as one history
+    /// (the checker allows a node one producer). Refuse; do not pick one.
+    #[test]
+    fn a_node_with_two_derivations_is_refused() {
+        let src = format!(
+            "{}\n{}\n{}\n",
+            DERIVED_SUBJECT,
+            r#"{"kind":"trope","id":"t_other","quality":"other","bearer":"b","context":"c","record":"r"}"#,
+            r#"{"kind":"edge","id":"e_second","effect":"attenuate","from":"t_other","to":"t_mid","grade":{"fate":{"quality":{"k":"Present"},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Single"}}}"#
+        );
+        let store = JsonlStore::load(&src).unwrap();
+        let q = parse("invoke \"mid\" under use_model \"strict\" show verdict").unwrap();
+        assert!(matches!(
+            plan(&store, &q),
+            Err(PlanError::AmbiguousHistory { .. })
+        ));
+    }
+
+    /// Defect 3, at the wire: a merge demand must appear in the emitted floor.
+    #[test]
+    fn a_merge_demand_reaches_the_emitted_floor() {
+        let src = format!(
+            "{}\n{}\n",
+            DERIVED_SUBJECT,
+            r#"{"kind":"use_model","name":"unmerged","floor":{"fate":{"quality":{"k":"Attenuated","delta":9}},"merge":{"k":"Single"}}}"#
+        );
+        let store = JsonlStore::load(&src).unwrap();
+        let q = parse("invoke \"mid\" under use_model \"unmerged\" show verdict").unwrap();
+        let p = plan(&store, &q).unwrap();
+        let floor = p.document.to_json();
+        let floor = floor.get("use_model").unwrap().get("floor").unwrap();
+        assert_eq!(
+            floor
+                .get("merge")
+                .and_then(|m| m.get("k"))
+                .and_then(|k| k.as_str()),
+            Some("Single")
+        );
     }
 }

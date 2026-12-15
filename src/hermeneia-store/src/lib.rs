@@ -106,6 +106,11 @@ pub trait StoreProvider {
     fn neighbours(&self, id: &str, max_loss: Delta) -> Result<Vec<Trope>, StoreError>;
     /// All maximal transformation paths leading out of `from`.
     fn paths_from(&self, from: &str) -> Result<Vec<Path>, StoreError>;
+    /// Every recorded transformation whose output is `to`: the particular's
+    /// own derivation. Empty means `to` is an original record. The planner
+    /// needs this to emit a complete history — see docs/SPEC.adoc
+    /// §"History completeness".
+    fn edges_into(&self, to: &str) -> Result<Vec<StoreEdge>, StoreError>;
     /// Resolve a named use-model to its floor.
     fn use_model(&self, name: &str) -> Result<UseModelDef, StoreError>;
 }
@@ -205,37 +210,32 @@ fn parse_fate(v: &Json) -> Result<Fate, String> {
     Fate::from_json(v)
 }
 
+/// Decode a stored grade.
+///
+/// All six coordinates are REQUIRED, as the Trope IR schema requires them
+/// (`grade.required = [fate, bond, merge]`, `fate.required` = all four fields).
+/// An unstated coordinate is an error and is never read as `Present`, `Intact`
+/// or `Single`: those are the best values, and defaulting to them would credit
+/// a transformation with retention nobody declared.
 fn parse_grade(v: &Json) -> Result<Grade, String> {
     let f = v.get("fate").ok_or("grade missing 'fate'")?;
     let pick = |k: &str| -> Result<Fate, String> {
-        match f.get(k) {
-            Some(x) => parse_fate(x),
-            None => Ok(Fate::Present),
-        }
+        let x = f.get(k).ok_or_else(|| {
+            format!(
+                "grade missing 'fate.{}'; an unstated coordinate is not read as Present",
+                k
+            )
+        })?;
+        parse_fate(x).map_err(|e| format!("fate.{}: {}", k, e))
     };
-    let bond = match v
-        .get("bond")
-        .and_then(|b| b.get("k"))
-        .and_then(Json::as_str)
-    {
-        None | Some("Intact") => Bond::Intact,
-        Some("Withheld") => Bond::Withheld,
-        Some("Severed") => Bond::Severed,
-        Some(other) => return Err(format!("unknown or deceptive bond '{}'", other)),
-    };
-    let merge = match v.get("merge") {
-        None => Merge::Single,
-        Some(m) => match m.get("k").and_then(Json::as_str) {
-            Some("Single") | None => Merge::Single,
-            Some("Fused") => Merge::Fused(
-                m.get("tau")
-                    .and_then(Json::as_str)
-                    .ok_or("Fused merge missing required 'tau'")?
-                    .to_string(),
-            ),
-            Some(other) => return Err(format!("unknown or deceptive merge '{}'", other)),
-        },
-    };
+    let bond = Bond::from_json(
+        v.get("bond")
+            .ok_or("grade missing 'bond'; an unstated bond is not read as Intact")?,
+    )?;
+    let merge = Merge::from_json(
+        v.get("merge")
+            .ok_or("grade missing 'merge'; an unstated merge is not read as Single")?,
+    )?;
     Ok(Grade {
         quality: pick("quality")?,
         bearer: pick("bearer")?,
@@ -256,34 +256,47 @@ fn parse_edge(v: &Json) -> Result<StoreEdge, String> {
     })
 }
 
+/// Refuse any key outside `allowed`. A floor is a demand: a coordinate this
+/// loader skipped would leave the use-model weaker than it was declared, with
+/// nothing to show for it.
+fn only_keys(v: &Json, allowed: &[&str], what: &str) -> Result<(), String> {
+    match v {
+        Json::Obj(m) => match m.keys().find(|k| !allowed.contains(&k.as_str())) {
+            Some(k) => Err(format!(
+                "{} has unknown coordinate '{}' (expected: {})",
+                what,
+                k,
+                allowed.join(", ")
+            )),
+            None => Ok(()),
+        },
+        _ => Err(format!("{} must be an object", what)),
+    }
+}
+
 fn parse_use_model(v: &Json) -> Result<UseModelDef, String> {
     let floor_v = v.get("floor").ok_or("use_model missing 'floor'")?;
+    only_keys(floor_v, &["fate", "bond", "merge"], "floor")?;
     let mut floor = Floor::default();
     if let Some(f) = floor_v.get("fate") {
-        if let Some(x) = f.get("quality") {
-            floor.quality = Some(parse_fate(x)?);
-        }
-        if let Some(x) = f.get("bearer") {
-            floor.bearer = Some(parse_fate(x)?);
-        }
-        if let Some(x) = f.get("context") {
-            floor.context = Some(parse_fate(x)?);
-        }
-        if let Some(x) = f.get("record") {
-            floor.record = Some(parse_fate(x)?);
-        }
+        only_keys(f, &["quality", "bearer", "context", "record"], "floor.fate")?;
+        let pick = |k: &str| -> Result<Option<Fate>, String> {
+            f.get(k)
+                .map(|x| parse_fate(x).map_err(|e| format!("floor.fate.{}: {}", k, e)))
+                .transpose()
+        };
+        floor.quality = pick("quality")?;
+        floor.bearer = pick("bearer")?;
+        floor.context = pick("context")?;
+        floor.record = pick("record")?;
     }
-    if let Some(b) = floor_v
-        .get("bond")
-        .and_then(|b| b.get("k"))
-        .and_then(Json::as_str)
-    {
-        floor.bond = Some(match b {
-            "Intact" => Bond::Intact,
-            "Withheld" => Bond::Withheld,
-            "Severed" => Bond::Severed,
-            other => return Err(format!("unknown or deceptive bond in floor: '{}'", other)),
-        });
+    // Omitted means no demand. PRESENT means a demand, and one that cannot be
+    // read is an error rather than a silently weaker floor.
+    if let Some(b) = floor_v.get("bond") {
+        floor.bond = Some(Bond::from_json(b).map_err(|e| format!("floor.bond: {}", e))?);
+    }
+    if let Some(m) = floor_v.get("merge") {
+        floor.merge = Some(Merge::from_json(m).map_err(|e| format!("floor.merge: {}", e))?);
     }
     if floor.is_empty() {
         return Err("floor declares no demand; the schema requires at least one".into());
@@ -352,6 +365,13 @@ impl StoreProvider for JsonlStore {
             }
         }
         Ok(out)
+    }
+
+    fn edges_into(&self, to: &str) -> Result<Vec<StoreEdge>, StoreError> {
+        if !self.tropes.contains_key(to) {
+            return Err(StoreError::NotFound(format!("trope '{}'", to)));
+        }
+        Ok(self.edges.iter().filter(|e| e.to == to).cloned().collect())
     }
 
     fn use_model(&self, name: &str) -> Result<UseModelDef, StoreError> {
@@ -437,5 +457,113 @@ mod tests {
             JsonlStore::load(src),
             Err(StoreError::Malformed { .. })
         ));
+    }
+
+    const FULL_FATE: &str = r#""fate":{"quality":{"k":"Present"},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}}"#;
+
+    fn edge_line(grade_body: &str) -> String {
+        format!(
+            r#"{{"kind":"edge","id":"e","effect":"attenuate","from":"a","to":"b","grade":{{{}}}}}"#,
+            grade_body
+        )
+    }
+
+    /// Defect 2, at the seam where it bites: a stored grade whose delta does
+    /// not fit must fail the load.
+    #[test]
+    fn out_of_range_delta_fails_the_load() {
+        let src = edge_line(
+            r#""fate":{"quality":{"k":"Attenuated","delta":4294967296},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Single"}"#,
+        );
+        assert!(matches!(
+            JsonlStore::load(&src),
+            Err(StoreError::Malformed { .. })
+        ));
+    }
+
+    /// Defect 3. A floor's `merge` demand must reach the planner. Dropping it
+    /// leaves a use-model that demands less than it declares.
+    #[test]
+    fn floor_merge_demand_is_parsed() {
+        let src = r#"{"kind":"use_model","name":"u","floor":{"fate":{"quality":{"k":"Attenuated","delta":3}},"merge":{"k":"Single"}}}"#;
+        let s = JsonlStore::load(src).expect("a floor with a merge demand must load");
+        assert_eq!(s.use_model("u").unwrap().floor.merge, Some(Merge::Single));
+
+        // A merge demand on its own is a demand: the floor is not empty.
+        let only = r#"{"kind":"use_model","name":"m","floor":{"merge":{"k":"Fused","tau":"t"}}}"#;
+        let s = JsonlStore::load(only).expect("a merge-only floor declares a demand");
+        assert_eq!(
+            s.use_model("m").unwrap().floor.merge,
+            Some(Merge::Fused("t".into()))
+        );
+    }
+
+    /// Defect 3, same class: a coordinate the floor names but this loader
+    /// cannot read must be refused, not skipped.
+    #[test]
+    fn unreadable_floor_coordinates_are_refused() {
+        for floor in [
+            // a deceptive merge demand
+            r#"{"fate":{"quality":{"k":"Present"}},"merge":{"k":"Conflated"}}"#,
+            // a bond demand with no kind
+            r#"{"fate":{"quality":{"k":"Present"}},"bond":{}}"#,
+            // a misspelt coordinate
+            r#"{"fate":{"quality":{"k":"Present"},"recrod":{"k":"Present"}}}"#,
+            r#"{"fate":{"quality":{"k":"Present"}},"merg":{"k":"Single"}}"#,
+        ] {
+            let src = format!(r#"{{"kind":"use_model","name":"u","floor":{}}}"#, floor);
+            assert!(
+                matches!(JsonlStore::load(&src), Err(StoreError::Malformed { .. })),
+                "accepted floor {}",
+                floor
+            );
+        }
+    }
+
+    /// Defect 4. A grade coordinate the record does not state must not be read
+    /// as the best value. The schema requires all six; absence is an error.
+    #[test]
+    fn absent_grade_coordinates_are_errors_not_best_values() {
+        let complete = edge_line(&format!(
+            r#"{},"bond":{{"k":"Intact"}},"merge":{{"k":"Single"}}"#,
+            FULL_FATE
+        ));
+        assert!(JsonlStore::load(&complete).is_ok(), "control must load");
+
+        let cases = [
+            (
+                "fate.record absent",
+                r#""fate":{"quality":{"k":"Present"},"bearer":{"k":"Present"},"context":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Single"}"#.to_string(),
+            ),
+            (
+                "fate.quality absent",
+                r#""fate":{"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Single"}"#.to_string(),
+            ),
+            (
+                "bond absent",
+                format!(r#"{},"merge":{{"k":"Single"}}"#, FULL_FATE),
+            ),
+            (
+                "bond without a kind",
+                format!(r#"{},"bond":{{}},"merge":{{"k":"Single"}}"#, FULL_FATE),
+            ),
+            (
+                "merge absent",
+                format!(r#"{},"bond":{{"k":"Intact"}}"#, FULL_FATE),
+            ),
+            (
+                "merge without a kind",
+                format!(r#"{},"bond":{{"k":"Intact"}},"merge":{{}}"#, FULL_FATE),
+            ),
+        ];
+        for (what, body) in cases {
+            let got = JsonlStore::load(&edge_line(&body));
+            assert!(
+                matches!(got, Err(StoreError::Malformed { .. })),
+                "{}: loaded as {:?}",
+                what,
+                got.map(|s| s.edges)
+            );
+        }
     }
 }
