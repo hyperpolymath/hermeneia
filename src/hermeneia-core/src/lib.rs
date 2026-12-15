@@ -179,14 +179,17 @@ fn plan_invoke<S: StoreProvider>(store: &S, q: &Invoke) -> Result<Plan, PlanErro
         for e in into {
             // `seen` also stops a malformed cyclic store from looping; the
             // cycle's edges are still emitted and the checker rejects them.
-            if !seen.contains(&e.from) {
-                seen.push(e.from.clone());
-                frontier.push(e.from.clone());
+            // A fuse has two sources; each is walked, each once.
+            for i in &e.inputs {
+                if !seen.contains(i) {
+                    seen.push(i.clone());
+                    frontier.push(i.clone());
+                }
             }
             edges.push(Edge {
                 id: e.id,
                 effect: e.effect,
-                inputs: vec![e.from],
+                inputs: e.inputs,
                 output: e.to,
                 grade: e.grade,
             });

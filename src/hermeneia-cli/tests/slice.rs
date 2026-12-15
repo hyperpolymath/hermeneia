@@ -296,10 +296,9 @@ fn a_delta_past_u32_is_refused_not_licensed() {
 }
 
 /// Defect 3, after trope-checker tied the merge kind to the effect. Only a
-/// fuse blends, and this store's edges have one source, so a stored `Fused`
-/// merge cannot be true. It must be refused here, not sent to the checker.
-/// (That a merge demand reaches the emitted floor is tested in hermeneia-core;
-/// that the checker enforces it is trope-checker's `fuse-needs-single` case.)
+/// fuse blends, so a `Fused` merge on any other effect cannot be true. It must
+/// be refused here, not sent to the checker. (A merge floor failing end to end
+/// is `a_merge_demand_is_enforced`, below, through a stored fuse.)
 #[test]
 fn a_fused_merge_on_a_single_source_edge_is_refused() {
     let lines = [
@@ -387,8 +386,11 @@ fn a_merge_demand_is_enforced() {
             "{}",
             r.stdout
         );
-        assert!(r.stdout.contains("e_fuse"), "{}", r.stdout);
-        assert!(r.stdout.contains("merge"), "{}", r.stdout);
+        assert!(
+            r.stdout.contains("witness:   e_fuse (merge)"),
+            "{}",
+            r.stdout
+        );
     }
 }
 
