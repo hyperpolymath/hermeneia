@@ -496,4 +496,20 @@ mod tests {
         let back = Fate::from_json(&f.to_json()).unwrap();
         assert_eq!(f, back);
     }
+
+    /// Defect 2. A delta is a natural number on the wire, but `Delta::Q` holds
+    /// a u32. A value past u32::MAX must be refused, never wrapped: 2^32
+    /// wrapping to 0 turns the largest declared loss into no loss at all.
+    #[test]
+    fn delta_past_u32_is_rejected_not_wrapped() {
+        for n in [1i64 << 32, (1i64 << 32) + 6, i64::MAX] {
+            let got = Delta::from_json(&Json::Num(n));
+            assert!(got.is_err(), "delta {} decoded as {:?}", n, got);
+        }
+        // The boundary itself is in range and must still decode exactly.
+        assert_eq!(
+            Delta::from_json(&Json::Num(u32::MAX as i64)),
+            Ok(Delta::Q(u32::MAX))
+        );
+    }
 }

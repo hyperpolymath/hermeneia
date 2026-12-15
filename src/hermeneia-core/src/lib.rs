@@ -30,6 +30,13 @@ pub enum PlanError {
         subject: String,
         count: usize,
     },
+    /// A particular in the judged history has more than one recorded
+    /// derivation. The checker allows a node exactly one producing edge, and
+    /// choosing one here would hide the other's loss.
+    AmbiguousHistory {
+        node: String,
+        edges: Vec<String>,
+    },
     /// The emitted IR failed the structural checks.
     Ir(String),
     /// Asked to show something this build cannot honestly produce.
@@ -58,6 +65,14 @@ impl fmt::Display for PlanError {
                 "\"{}\" has {} candidate paths; choosing between them is `intervoke`, \
                  which is not implemented in this build",
                 subject, count
+            ),
+            PlanError::AmbiguousHistory { node, edges } => write!(
+                f,
+                "\"{}\" has {} recorded derivations ({}); a history with more than one \
+                 producer for a particular cannot be judged, and none is chosen for you",
+                node,
+                edges.len(),
+                edges.join(", ")
             ),
             PlanError::Ir(m) => write!(f, "emitted IR is invalid: {}", m),
             PlanError::CannotShow(s, why) => write!(f, "cannot show `{}`: {}", s.as_str(), why),
@@ -264,5 +279,89 @@ mod tests {
             parse("invoke \"real language\" under use_model \"critical-paraphrase\" show verdict")
                 .unwrap();
         assert!(matches!(plan(&store, &q), Err(PlanError::NoPath(_))));
+    }
+
+    /// A three-step history: an original, a lossy derivation of it (the
+    /// subject), and a further derivation (the terminus that gets judged).
+    const DERIVED_SUBJECT: &str = r#"
+{"kind":"trope","id":"t_origin","quality":"origin","bearer":"b","context":"c","record":"r"}
+{"kind":"trope","id":"t_mid","quality":"mid","bearer":"b","context":"c","record":"r"}
+{"kind":"trope","id":"t_end","quality":"end","bearer":"b","context":"c","record":"r"}
+{"kind":"edge","id":"e_lossy_ancestor","effect":"attenuate","from":"t_origin","to":"t_mid","grade":{"fate":{"quality":{"k":"Attenuated","delta":5},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Single"}}}
+{"kind":"edge","id":"e_forward","effect":"attenuate","from":"t_mid","to":"t_end","grade":{"fate":{"quality":{"k":"Attenuated","delta":1},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Single"}}}
+{"kind":"use_model","name":"strict","floor":{"fate":{"quality":{"k":"Attenuated","delta":3}}}}
+"#;
+
+    /// Defect 1. The checker treats a node with no producing edge as an
+    /// original record with grade ε. So the emitted DAG must carry EVERY edge
+    /// into the judged output, transitively — leave out the subject's own
+    /// derivation and the subject is judged as if it had lost nothing.
+    #[test]
+    fn history_of_a_derived_subject_is_emitted_whole() {
+        let store = JsonlStore::load(DERIVED_SUBJECT).unwrap();
+        let q = parse("invoke \"mid\" under use_model \"strict\" show verdict").unwrap();
+        let p = plan(&store, &q).expect("should plan");
+        assert_eq!(p.terminus, "t_end");
+
+        let ids: Vec<&str> = p.document.edges.iter().map(|e| e.id.as_str()).collect();
+        assert!(
+            ids.contains(&"e_lossy_ancestor"),
+            "the edge INTO the subject is missing, so the subject is judged as a root: {:?}",
+            ids
+        );
+        assert!(ids.contains(&"e_forward"), "{:?}", ids);
+
+        // Stated generally: every stored edge into any emitted node is emitted.
+        for n in &p.document.nodes {
+            for stored in store.edges_into(&n.id).unwrap() {
+                assert!(
+                    ids.contains(&stored.id.as_str()),
+                    "node {} is emitted without its producing edge {}",
+                    n.id,
+                    stored.id
+                );
+            }
+        }
+        assert!(p.document.validate().is_ok());
+    }
+
+    /// Two recorded derivations of one node cannot be laid out as one history
+    /// (the checker allows a node one producer). Refuse; do not pick one.
+    #[test]
+    fn a_node_with_two_derivations_is_refused() {
+        let src = format!(
+            "{}\n{}\n{}\n",
+            DERIVED_SUBJECT,
+            r#"{"kind":"trope","id":"t_other","quality":"other","bearer":"b","context":"c","record":"r"}"#,
+            r#"{"kind":"edge","id":"e_second","effect":"attenuate","from":"t_other","to":"t_mid","grade":{"fate":{"quality":{"k":"Present"},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Single"}}}"#
+        );
+        let store = JsonlStore::load(&src).unwrap();
+        let q = parse("invoke \"mid\" under use_model \"strict\" show verdict").unwrap();
+        assert!(matches!(
+            plan(&store, &q),
+            Err(PlanError::AmbiguousHistory { .. })
+        ));
+    }
+
+    /// Defect 3, at the wire: a merge demand must appear in the emitted floor.
+    #[test]
+    fn a_merge_demand_reaches_the_emitted_floor() {
+        let src = format!(
+            "{}\n{}\n",
+            DERIVED_SUBJECT,
+            r#"{"kind":"use_model","name":"unmerged","floor":{"fate":{"quality":{"k":"Attenuated","delta":9}},"merge":{"k":"Single"}}}"#
+        );
+        let store = JsonlStore::load(&src).unwrap();
+        let q = parse("invoke \"mid\" under use_model \"unmerged\" show verdict").unwrap();
+        let p = plan(&store, &q).unwrap();
+        let floor = p.document.to_json();
+        let floor = floor.get("use_model").unwrap().get("floor").unwrap();
+        assert_eq!(
+            floor
+                .get("merge")
+                .and_then(|m| m.get("k"))
+                .and_then(|k| k.as_str()),
+            Some("Single")
+        );
     }
 }
