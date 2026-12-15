@@ -8,6 +8,29 @@ https://semver.org/spec/v2.0.0.html[Semantic Versioning].
 
 === [Unreleased]
 
+==== Added
+
+* *The store can record a two-source fuse (2026-12-15).* An edge may now state
+its ends as `+"inputs":[…],"output":…+`, the spelling Vocarium's store and the
+Trope IR use; `+from+`/`+to+` is unchanged and still means one source. A fuse
+takes two distinct `+inputs+` and a `+Fused+` merge with a non-empty `+tau+`.
+The planner walks both sources and emits one `+fuse+` IR edge with both inputs
+and the merge unchanged. The loader refuses, by fault name: `+fuse-arity+`,
+`+fuse-duplicate-source+`, `+fuse-needs-fused-merge+`,
+`+fused-merge-needs-tau+`, `+single-source-arity+`, `+fused-merge-needs-fuse+`
+(the refusal added in the entry below, now named) and `+edge-ends+` (the two
+spellings mixed). `+StoreEdge.from+` became `+StoreEdge.inputs+`, a change to
+the Rust seam and not to stored files. `+a_merge_demand_is_enforced+` is
+restored end to end through a stored fuse, against `+tropecheck-rs+` at
+`+a964ea7+`: p-insufficient with witness `+e_fuse (merge)+` under a floor
+demanding `+Single+`, p-sufficient under a floor that demands nothing of merge.
+This supersedes the sentence below that no end-to-end test shows a merge floor
+failing. Run locally: 62 unit and gate tests, 14 end-to-end slice tests.
+Nothing here is proved. The emitted fuse IR was accepted by the checker's
+decoder; it was not validated against `+trope-ir.schema.json+` with ajv.
+Only the edge ends match Vocarium; its `+t+` discriminator and other fields are
+not read, which is flagged for the owner.
+
 ==== Fixed
 
 * *A `+Fused+` merge on a single-source edge was sent to the checker

@@ -282,9 +282,56 @@ Two limits follow, and both refuse instead of guessing:
 * A particular with more than one recorded derivation is refused
   (`AmbiguousHistory`). The checker accepts one producer per node, and choosing
   one would hide the other's loss.
-* The JSONL store's edges have one input, so it cannot record a `fuse`. A
-  history that needs one cannot be stored here yet. For the same reason a stored
-  `Fused` merge is refused on load: without a fuse it cannot be true.
+* A stored `Fused` merge on any effect but `fuse` is refused on load: only a
+  fuse blends, so without one it cannot be true.
+
+=== Stored edges and the fuse [[stored-edges]]
+
+A stored edge states its two ends in one of two spellings, never a mix:
+
+[source,json]
+----
+{"kind":"edge","id":"e1","effect":"attenuate","from":"a","to":"b","grade":{…}}
+{"kind":"edge","id":"e2","effect":"fuse","inputs":["a","b"],"output":"ab","grade":{…}}
+----
+
+`from`/`to` names one source and is unchanged. `inputs`/`output` is the
+spelling Vocarium's store uses for its edges (read from
+`vocarium/examples/vocarium-ingest.jsonl`) and the Trope IR uses for its own;
+it is the only one that can state the two sources of a fuse, and it may also
+state a single-source edge. Only the two ends are shared with Vocarium: its
+records are discriminated by `t`, not `kind`, name a use-model by `id`, and
+carry `warrant_id` and `source`, none of which this loader reads. A Vocarium
+file does not load here.
+
+The loader enforces what the Trope IR schema requires of an edge, so that a
+record that cannot be true fails the load, by name, and is not sent to the
+checker:
+
+[cols="1,3", options="header"]
+|===
+| Fault | Refused record
+
+| `edge-ends` | both spellings, half of each, an end missing, or `inputs` that is not an array of ids
+| `fuse-arity` | a fuse with fewer or more than two sources (`from` names one, so it cannot spell a fuse)
+| `fuse-duplicate-source` | a fuse naming the same source twice
+| `fuse-needs-fused-merge` | a fuse whose merge is not `Fused`
+| `fused-merge-needs-tau` | a `Fused` merge with an absent or empty `tau`
+| `single-source-arity` | any other effect without exactly one source
+| `fused-merge-needs-fuse` | a `Fused` merge on any other effect
+|===
+
+The planner walks both sources of a fuse backwards, so the history of each is
+emitted, and emits the fuse as one IR edge: `effect: "fuse"`, both `inputs` in
+the stored order, the `Fused` merge and its `tau` unchanged. A fuse lies on the
+forward path from either of its sources. What the blend does to the accumulated
+grade is the checker's to compute; nothing here composes or joins grades.
+
+None of this is proved. It is tested: the loader refusals by unit test, the
+emission by unit test, and one fuse end to end against `tropecheck-rs`
+(`a_merge_demand_is_enforced`: p-insufficient with witness coordinate `merge`
+under a floor demanding `Single`; p-sufficient under a floor that demands
+nothing of merge).
 
 === Stored grades and floors are read strictly
 
