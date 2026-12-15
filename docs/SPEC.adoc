@@ -112,8 +112,9 @@ Two constraints matter for the emitter, both read from the schema's conditional
 `allOf`:
 
 * `edge.inputs` has `maxItems: 2` globally.
-* `effect: "fuse"` requires *exactly* two inputs and a `Fused` merge carrying a
-  `tau` label; **every other effect requires exactly one input**.
+* `effect: "fuse"` requires *exactly* two distinct inputs and a `Fused` merge
+  carrying a `tau` label; **every other effect requires exactly one input and a
+  `Single` merge** (only a fuse blends).
 
 The `prevent` profile makes the deceptive elements (`Falsified`, `Misbound`,
 `Conflated`) unrepresentable at the IR boundary — the schema rejects them
@@ -282,7 +283,8 @@ Two limits follow, and both refuse instead of guessing:
   (`AmbiguousHistory`). The checker accepts one producer per node, and choosing
   one would hide the other's loss.
 * The JSONL store's edges have one input, so it cannot record a `fuse`. A
-  history that needs one cannot be stored here yet.
+  history that needs one cannot be stored here yet. For the same reason a stored
+  `Fused` merge is refused on load: without a fuse it cannot be true.
 
 === Stored grades and floors are read strictly
 
