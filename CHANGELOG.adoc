@@ -8,7 +8,51 @@ https://semver.org/spec/v2.0.0.html[Semantic Versioning].
 
 === [Unreleased]
 
+==== Added
+
+* *The store can record a two-source fuse (2026-12-15).* An edge may now state
+its ends as `+"inputs":[…],"output":…+`, the spelling Vocarium's store and the
+Trope IR use; `+from+`/`+to+` is unchanged and still means one source. A fuse
+takes two distinct `+inputs+` and a `+Fused+` merge with a non-empty `+tau+`.
+The planner walks both sources and emits one `+fuse+` IR edge with both inputs
+and the merge unchanged. The loader refuses, by fault name: `+fuse-arity+`,
+`+fuse-duplicate-source+`, `+fuse-needs-fused-merge+`,
+`+fused-merge-needs-tau+`, `+single-source-arity+`, `+fused-merge-needs-fuse+`
+(the refusal added in the entry below, now named) and `+edge-ends+` (the two
+spellings mixed). `+StoreEdge.from+` became `+StoreEdge.inputs+`, a change to
+the Rust seam and not to stored files. `+a_merge_demand_is_enforced+` is
+restored end to end through a stored fuse, against `+tropecheck-rs+` at
+`+a964ea7+`: p-insufficient with witness `+e_fuse (merge)+` under a floor
+demanding `+Single+`, p-sufficient under a floor that demands nothing of merge.
+This supersedes the sentence below that no end-to-end test shows a merge floor
+failing. Run locally: 62 unit and gate tests, 14 end-to-end slice tests.
+Nothing here is proved. The emitted fuse IR was accepted by the checker's
+decoder; it was not validated against `+trope-ir.schema.json+` with ajv.
+Only the edge ends match Vocarium; its `+t+` discriminator and other fields are
+not read, which is flagged for the owner.
+
 ==== Fixed
+
+* *A `+Fused+` merge on a single-source edge was sent to the checker
+(2026-12-15).* trope-checker now ties the merge kind to the effect: only a fuse
+carries `+Fused+`, and a fuse takes two distinct inputs (its pull requests 141
+and 142). A stored edge here has one source, so a `+Fused+` merge on it cannot be
+true. The store accepted it and the emitted IR drew `+validation-fault+` from
+the checker at trope-checker `+main+`; at the old pin the checker judged it.
+The loader now refuses it, naming the edge, and `+Document::validate+` mirrors
+both rules. The end-to-end test `+a_merge_demand_is_enforced+` built such an
+edge to show the checker enforcing a merge floor; it is replaced by
+`+a_fused_merge_on_a_single_source_edge_is_refused+`. No end-to-end test here
+now shows a merge floor failing, because this store cannot express a fuse; that
+a merge demand reaches the emitted floor is still tested in `+hermeneia-core+`.
+Whether the store should gain two-source fuse edges is flagged for the owner.
+
+* *Stack coherence: the checker pin (2026-12-15).* The slice workflow pins
+trope-checker at `+a964ea7+` (was `+0dceab6+`), the commit vocarium moves to in
+its own pull request. The new pin carries the loss addition overflow fix (pull
+request 135) and the stricter decoder and schema (141, 142). Run locally at the
+new pin: 50 unit tests and 11 end-to-end slice tests pass, and the workflow's
+conformance step agrees on all 20 fixtures.
 
 * *Four defects that erred towards licensing (2026-12-15).* Each was found by
 reading, confirmed by a failing test, then fixed; the end-to-end tests run

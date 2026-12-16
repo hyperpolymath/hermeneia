@@ -34,11 +34,14 @@ pub struct Trope {
 
 /// A recorded transformation between particulars, carrying a DECLARED grade.
 /// The store keeps grades; it does not compute them — Haec produces them.
+///
+/// `inputs` holds one source for every effect but `fuse`, which holds two
+/// distinct ones, in the order recorded. The JSONL loader enforces that.
 #[derive(Clone, Debug)]
 pub struct StoreEdge {
     pub id: String,
     pub effect: String,
-    pub from: TropeId,
+    pub inputs: Vec<TropeId>,
     pub to: TropeId,
     pub grade: Grade,
 }
@@ -118,7 +121,8 @@ pub trait StoreProvider {
 // ───────────────────────── the JSONL stub ─────────────────────────
 
 /// A JSONL store. Each line is one record discriminated by `kind`:
-/// `trope`, `edge`, or `use_model`.
+/// `trope`, `edge`, or `use_model`. An edge states its ends as `from`/`to`
+/// (one source) or as `inputs`/`output` (one source, or the two of a fuse).
 #[derive(Debug, Default)]
 pub struct JsonlStore {
     tropes: BTreeMap<TropeId, Trope>,
@@ -246,13 +250,117 @@ fn parse_grade(v: &Json) -> Result<Grade, String> {
     })
 }
 
+/// The two ends of a stored edge, in one of two spellings and never a mix:
+///
+/// * `"from": id, "to": id` — one source. The original spelling; unchanged.
+/// * `"inputs": [id…], "output": id` — the spelling Vocarium's store and the
+///   Trope IR use, and the only one that can state the two sources of a fuse.
+///
+/// Fault name: `edge-ends`.
+fn parse_ends(v: &Json, id: &str) -> Result<(Vec<TropeId>, TropeId), String> {
+    let has = |k: &str| v.get(k).is_some();
+    let fault = |why: &str| {
+        format!(
+            "edge '{}': edge-ends: {} (state either 'from' and 'to', or 'inputs' and 'output')",
+            id, why
+        )
+    };
+    match (has("from"), has("to"), has("inputs"), has("output")) {
+        (true, true, false, false) => {
+            let from = field(v, "from").map_err(|e| fault(&e))?;
+            let to = field(v, "to").map_err(|e| fault(&e))?;
+            Ok((vec![from.to_string()], to.to_string()))
+        }
+        (false, false, true, true) => {
+            let items = match v.get("inputs") {
+                Some(Json::Arr(items)) => items,
+                _ => return Err(fault("'inputs' must be an array of trope ids")),
+            };
+            let inputs = items
+                .iter()
+                .map(|i| i.as_str().map(str::to_string))
+                .collect::<Option<Vec<TropeId>>>()
+                .ok_or_else(|| fault("'inputs' must be an array of trope ids"))?;
+            let output = field(v, "output").map_err(|e| fault(&e))?;
+            Ok((inputs, output.to_string()))
+        }
+        _ => Err(fault("the two spellings are mixed, or an end is missing")),
+    }
+}
+
+/// Decode a stored edge. The rules tying sources and merge to the effect are
+/// the Trope IR schema's, enforced here so that a record which cannot be true
+/// fails the load instead of reaching the checker. Each refusal carries a
+/// fault name:
+///
+/// * `fuse-arity` — a fuse with fewer or more than two sources.
+/// * `fuse-duplicate-source` — a fuse naming one source twice.
+/// * `fuse-needs-fused-merge` — a fuse whose merge is not `Fused`.
+/// * `fused-merge-needs-tau` — a `Fused` merge with an absent or empty tau.
+/// * `single-source-arity` — any other effect without exactly one source.
+/// * `fused-merge-needs-fuse` — a `Fused` merge on any other effect: only a
+///   fuse blends.
 fn parse_edge(v: &Json) -> Result<StoreEdge, String> {
+    let id = field(v, "id")?.to_string();
+    let effect = field(v, "effect")?.to_string();
+    let (inputs, to) = parse_ends(v, &id)?;
+    let grade_v = v.get("grade").ok_or("edge missing 'grade'")?;
+    // Named before the grade is decoded, so the fault is reported against the
+    // edge. `Merge::from_json` refuses the same thing for floors.
+    if let Some(m) = grade_v.get("merge") {
+        let fused = m.get("k").and_then(Json::as_str) == Some("Fused");
+        let tau = m.get("tau").and_then(Json::as_str).unwrap_or("");
+        if fused && tau.is_empty() {
+            return Err(format!(
+                "edge '{}': fused-merge-needs-tau: a Fused merge must carry a non-empty 'tau'",
+                id
+            ));
+        }
+    }
+    let grade = parse_grade(grade_v)?;
+    let fused = matches!(grade.merge, Merge::Fused(_));
+    if effect == "fuse" {
+        if inputs.len() != 2 {
+            return Err(format!(
+                "edge '{}': fuse-arity: a fuse takes exactly two sources, got {}",
+                id,
+                inputs.len()
+            ));
+        }
+        if inputs[0] == inputs[1] {
+            return Err(format!(
+                "edge '{}': fuse-duplicate-source: a fuse takes two distinct sources, got '{}' twice",
+                id, inputs[0]
+            ));
+        }
+        if !fused {
+            return Err(format!(
+                "edge '{}': fuse-needs-fused-merge: a fuse blends, so its merge must be Fused with a tau",
+                id
+            ));
+        }
+    } else {
+        if inputs.len() != 1 {
+            return Err(format!(
+                "edge '{}': single-source-arity: effect '{}' takes exactly one source, got {}",
+                id,
+                effect,
+                inputs.len()
+            ));
+        }
+        if fused {
+            return Err(format!(
+                "edge '{}': fused-merge-needs-fuse: a Fused merge needs a fuse; effect '{}' blends nothing",
+                id, effect
+            ));
+        }
+    }
     Ok(StoreEdge {
-        id: field(v, "id")?.to_string(),
-        effect: field(v, "effect")?.to_string(),
-        from: field(v, "from")?.to_string(),
-        to: field(v, "to")?.to_string(),
-        grade: parse_grade(v.get("grade").ok_or("edge missing 'grade'")?)?,
+        id,
+        effect,
+        inputs,
+        to,
+        grade,
     })
 }
 
@@ -345,7 +453,7 @@ impl StoreProvider for JsonlStore {
             let nexts: Vec<&StoreEdge> = self
                 .edges
                 .iter()
-                .filter(|e| e.from == at && !seen.contains(&e.to))
+                .filter(|e| e.inputs.contains(&at) && !seen.contains(&e.to))
                 .collect();
             if nexts.is_empty() {
                 if !acc.is_empty() {
@@ -468,6 +576,30 @@ mod tests {
         )
     }
 
+    /// Only a fuse blends: a single-source edge that declares `Fused` fails
+    /// the load, and the same edge declaring `Single` loads.
+    #[test]
+    fn a_fused_merge_on_a_single_source_edge_fails_the_load() {
+        let fused = edge_line(&format!(
+            r#"{},"bond":{{"k":"Intact"}},"merge":{{"k":"Fused","tau":"t"}}"#,
+            FULL_FATE
+        ));
+        match JsonlStore::load(&fused) {
+            Err(StoreError::Malformed { msg, .. }) => {
+                assert!(msg.contains("Fused"), "{}", msg)
+            }
+            other => panic!("expected Malformed, got {:?}", other),
+        }
+        let single = edge_line(&format!(
+            r#"{},"bond":{{"k":"Intact"}},"merge":{{"k":"Single"}}"#,
+            FULL_FATE
+        ));
+        assert!(!matches!(
+            JsonlStore::load(&single),
+            Err(StoreError::Malformed { .. })
+        ));
+    }
+
     /// Defect 2, at the seam where it bites: a stored grade whose delta does
     /// not fit must fail the load.
     #[test]
@@ -565,5 +697,155 @@ mod tests {
                 got.map(|s| s.edges)
             );
         }
+    }
+
+    // ───────────── two-source fuse edges ─────────────
+
+    fn fuse_line(sources: &str, merge: &str) -> String {
+        format!(
+            r#"{{"kind":"edge","id":"e_fuse","effect":"fuse",{},"grade":{{{},"bond":{{"k":"Intact"}},"merge":{}}}}}"#,
+            sources, FULL_FATE, merge
+        )
+    }
+
+    const FUSED: &str = r#"{"k":"Fused","tau":"average-of-two"}"#;
+
+    fn refusal(line: &str) -> String {
+        match JsonlStore::load(line) {
+            Err(StoreError::Malformed { msg, .. }) => msg,
+            other => panic!("expected Malformed for {}, got {:?}", line, other),
+        }
+    }
+
+    /// A fuse is recorded with `inputs` (two distinct sources) and `output`,
+    /// the spelling Vocarium's store and the Trope IR both use.
+    #[test]
+    fn a_two_source_fuse_loads_and_keeps_both_sources_and_its_tau() {
+        let s = JsonlStore::load(&fuse_line(r#""inputs":["a","b"],"output":"ab""#, FUSED))
+            .expect("a well-formed fuse must load");
+        assert_eq!(s.edges.len(), 1);
+        let e = &s.edges[0];
+        assert_eq!(e.effect, "fuse");
+        assert_eq!(e.inputs, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(e.to, "ab");
+        assert_eq!(e.grade.merge, Merge::Fused("average-of-two".into()));
+    }
+
+    /// The `from`/`to` spelling of a single-source edge still loads, and so
+    /// does the same edge spelt `inputs`/`output`.
+    #[test]
+    fn a_single_source_edge_loads_in_either_spelling() {
+        let grade = format!(
+            r#""grade":{{{},"bond":{{"k":"Intact"}},"merge":{{"k":"Single"}}}}"#,
+            FULL_FATE
+        );
+        for ends in [r#""from":"a","to":"b""#, r#""inputs":["a"],"output":"b""#] {
+            let line = format!(
+                r#"{{"kind":"edge","id":"e","effect":"attenuate",{},{}}}"#,
+                ends, grade
+            );
+            let s = JsonlStore::load(&line).unwrap_or_else(|e| panic!("{}: {}", ends, e));
+            assert_eq!(s.edges[0].inputs, vec!["a".to_string()], "{}", ends);
+            assert_eq!(s.edges[0].to, "b", "{}", ends);
+        }
+    }
+
+    #[test]
+    fn a_fuse_with_fewer_than_two_sources_is_refused() {
+        for sources in [
+            r#""inputs":["a"],"output":"ab""#,
+            r#""inputs":[],"output":"ab""#,
+            // `from` names one source, so it cannot spell a fuse.
+            r#""from":"a","to":"ab""#,
+        ] {
+            let msg = refusal(&fuse_line(sources, FUSED));
+            assert!(msg.contains("fuse-arity"), "{}: {}", sources, msg);
+            assert!(msg.contains("e_fuse"), "{}", msg);
+        }
+    }
+
+    #[test]
+    fn a_fuse_with_more_than_two_sources_is_refused() {
+        let msg = refusal(&fuse_line(
+            r#""inputs":["a","b","c"],"output":"abc""#,
+            FUSED,
+        ));
+        assert!(msg.contains("fuse-arity"), "{}", msg);
+        assert!(msg.contains("got 3"), "{}", msg);
+    }
+
+    #[test]
+    fn a_fuse_of_one_source_twice_is_refused() {
+        let msg = refusal(&fuse_line(r#""inputs":["a","a"],"output":"aa""#, FUSED));
+        assert!(msg.contains("fuse-duplicate-source"), "{}", msg);
+    }
+
+    #[test]
+    fn a_fuse_without_a_fused_merge_is_refused() {
+        let msg = refusal(&fuse_line(
+            r#""inputs":["a","b"],"output":"ab""#,
+            r#"{"k":"Single"}"#,
+        ));
+        assert!(msg.contains("fuse-needs-fused-merge"), "{}", msg);
+    }
+
+    #[test]
+    fn a_fuse_with_an_empty_or_absent_tau_is_refused() {
+        for merge in [r#"{"k":"Fused","tau":""}"#, r#"{"k":"Fused"}"#] {
+            let msg = refusal(&fuse_line(r#""inputs":["a","b"],"output":"ab""#, merge));
+            assert!(msg.contains("fused-merge-needs-tau"), "{}: {}", merge, msg);
+        }
+    }
+
+    /// The other side of the same rule: every effect but fuse has one source.
+    #[test]
+    fn a_non_fuse_edge_with_two_sources_is_refused() {
+        let line = format!(
+            r#"{{"kind":"edge","id":"e","effect":"attenuate","inputs":["a","b"],"output":"c","grade":{{{},"bond":{{"k":"Intact"}},"merge":{{"k":"Single"}}}}}}"#,
+            FULL_FATE
+        );
+        assert!(refusal(&line).contains("single-source-arity"));
+    }
+
+    /// One spelling per edge. A record that states its ends twice, or half in
+    /// each spelling, is refused; neither statement is preferred.
+    #[test]
+    fn mixed_or_missing_edge_ends_are_refused() {
+        for ends in [
+            r#""from":"a","inputs":["a","b"],"output":"ab""#,
+            r#""inputs":["a","b"],"to":"ab""#,
+            r#""inputs":["a","b"],"output":"ab","to":"ab""#,
+            r#""inputs":["a","b"]"#,
+            r#""output":"ab""#,
+            r#""inputs":"a","output":"ab""#,
+            r#""inputs":["a",7],"output":"ab""#,
+        ] {
+            let msg = refusal(&fuse_line(ends, FUSED));
+            assert!(msg.contains("edge-ends"), "{}: {}", ends, msg);
+        }
+    }
+
+    /// A fuse is reachable forwards from either of its sources and appears
+    /// once among the derivations of its output.
+    #[test]
+    fn a_fuse_is_on_the_path_from_each_source() {
+        let src = [
+            r#"{"kind":"trope","id":"a","quality":"qa","bearer":"b","context":"c","record":"r"}"#
+                .to_string(),
+            r#"{"kind":"trope","id":"b","quality":"qb","bearer":"b","context":"c","record":"r"}"#
+                .to_string(),
+            r#"{"kind":"trope","id":"ab","quality":"qab","bearer":"b","context":"c","record":"r"}"#
+                .to_string(),
+            fuse_line(r#""inputs":["a","b"],"output":"ab""#, FUSED),
+        ]
+        .join("\n");
+        let s = JsonlStore::load(&src).unwrap();
+        for from in ["a", "b"] {
+            let paths = s.paths_from(from).unwrap();
+            assert_eq!(paths.len(), 1, "from {}", from);
+            assert_eq!(paths[0].terminus, "ab");
+            assert_eq!(paths[0].edges[0].id, "e_fuse");
+        }
+        assert_eq!(s.edges_into("ab").unwrap().len(), 1);
     }
 }

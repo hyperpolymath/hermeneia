@@ -295,11 +295,12 @@ fn a_delta_past_u32_is_refused_not_licensed() {
     assert!(r.stderr.contains("delta"), "{}", r.stderr);
 }
 
-/// Defect 3, against the reference semantics. The path carries a labelled
-/// merge; the use demands an unmerged particular. Lose the demand and the
-/// verdict flips to p-sufficient.
+/// Defect 3, after trope-checker tied the merge kind to the effect. Only a
+/// fuse blends, so a `Fused` merge on any other effect cannot be true. It must
+/// be refused here, not sent to the checker. (A merge floor failing end to end
+/// is `a_merge_demand_is_enforced`, below, through a stored fuse.)
 #[test]
-fn a_merge_demand_is_enforced() {
+fn a_fused_merge_on_a_single_source_edge_is_refused() {
     let lines = [
         trope("t_a", "a"),
         trope("t_b", "b"),
@@ -314,11 +315,12 @@ fn a_merge_demand_is_enforced() {
     ];
     let r = query_store("merge", &lines, "a", "unmerged");
     assert_eq!(
-        r.code, 1,
-        "expected p-insufficient on the merge coordinate\n{}{}",
+        r.code, 2,
+        "expected a hermeneia-side refusal\n{}{}",
         r.stdout, r.stderr
     );
-    assert!(r.stdout.contains("merge"), "{}", r.stdout);
+    assert!(r.stderr.contains("Fused"), "{}", r.stderr);
+    assert!(!r.stderr.contains("checker fault"), "{}", r.stderr);
 }
 
 /// Defect 4, end to end. The grade does not state its quality fate. Read as
@@ -342,4 +344,90 @@ fn an_unstated_grade_coordinate_is_refused_not_licensed() {
         r.stdout, r.stderr
     );
     assert!(r.stderr.contains("quality"), "{}", r.stderr);
+}
+
+// ───────────── a merge floor, end to end, through a stored fuse ─────────────
+
+fn fuse(id: &str, a: &str, b: &str, to: &str, tau: &str) -> String {
+    format!(
+        r#"{{"kind":"edge","id":"{}","effect":"fuse","inputs":["{}","{}"],"output":"{}","grade":{{"fate":{{"quality":{{"k":"Present"}},{}}},"bond":{{"k":"Intact"}},"merge":{{"k":"Fused","tau":"{}"}}}}}}"#,
+        id, a, b, to, FULL, tau
+    )
+}
+
+fn fused_store() -> Vec<String> {
+    vec![
+        trope("t_s1", "station one"),
+        trope("t_s2", "station two"),
+        trope("t_avg", "average"),
+        fuse("e_fuse", "t_s1", "t_s2", "t_avg", "average-of-two"),
+        // Demands an unblended particular.
+        r#"{"kind":"use_model","name":"unmerged","floor":{"merge":{"k":"Single"}}}"#.to_string(),
+        // Demands nothing of merge.
+        r#"{"kind":"use_model","name":"quality-only","floor":{"fate":{"quality":{"k":"Attenuated","delta":3}}}}"#.to_string(),
+    ]
+}
+
+/// Defect 3, restored end to end. Two particulars are fused, and the fuse
+/// loses nothing on any other coordinate. Under a floor that demands merge
+/// `Single` the result is p-insufficient and the checker names the fuse and
+/// the merge coordinate. Whichever source the query starts from.
+#[test]
+fn a_merge_demand_is_enforced() {
+    for subject in ["station one", "station two"] {
+        let r = query_store("fuse-strict", &fused_store(), subject, "unmerged");
+        assert_eq!(
+            r.code, 1,
+            "{}: expected p-insufficient: the judged particular is a blend\n{}{}",
+            subject, r.stdout, r.stderr
+        );
+        assert!(
+            r.stdout.contains("verdict:   p-insufficient"),
+            "{}",
+            r.stdout
+        );
+        assert!(
+            r.stdout.contains("witness:   e_fuse (merge)"),
+            "{}",
+            r.stdout
+        );
+    }
+}
+
+/// The same fuse under a floor that demands nothing of merge is p-sufficient:
+/// the insufficiency above is the merge demand and nothing else.
+#[test]
+fn the_same_fuse_is_licensed_when_merge_is_not_demanded() {
+    let r = query_store("fuse-loose", &fused_store(), "station one", "quality-only");
+    assert_eq!(r.code, 0, "expected p-sufficient\n{}{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("verdict:   p-sufficient"), "{}", r.stdout);
+}
+
+/// The emitted IR for the fuse case, as text: a `fuse` edge, both inputs, a
+/// Fused merge with its tau.
+#[test]
+fn emit_ir_carries_the_fuse() {
+    let path = std::env::temp_dir().join(format!(
+        "hermeneia-slice-{}-fuse-emit.jsonl",
+        std::process::id()
+    ));
+    std::fs::write(&path, fused_store().join("\n")).expect("write store");
+    let r = run(&[
+        "query",
+        "--emit-ir",
+        "--store",
+        path.to_str().unwrap(),
+        "-e",
+        "invoke \"station one\" under use_model \"unmerged\" show verdict",
+    ]);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let flat: String = r.stdout.split_whitespace().collect();
+    assert!(flat.contains(r#""effect":"fuse""#), "{}", r.stdout);
+    assert!(flat.contains(r#""inputs":["t_s1","t_s2"]"#), "{}", r.stdout);
+    assert!(
+        flat.contains(r#""merge":{"k":"Fused","tau":"average-of-two"}"#),
+        "{}",
+        r.stdout
+    );
 }
