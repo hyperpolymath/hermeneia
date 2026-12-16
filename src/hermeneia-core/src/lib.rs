@@ -179,14 +179,18 @@ fn plan_invoke<S: StoreProvider>(store: &S, q: &Invoke) -> Result<Plan, PlanErro
         for e in into {
             // `seen` also stops a malformed cyclic store from looping; the
             // cycle's edges are still emitted and the checker rejects them.
-            if !seen.contains(&e.from) {
-                seen.push(e.from.clone());
-                frontier.push(e.from.clone());
+            // A fuse has two sources; both histories are part of the judged
+            // node's history, so both are walked.
+            for src in &e.from {
+                if !seen.contains(src) {
+                    seen.push(src.clone());
+                    frontier.push(src.clone());
+                }
             }
             edges.push(Edge {
                 id: e.id,
                 effect: e.effect,
-                inputs: vec![e.from],
+                inputs: e.from,
                 output: e.to,
                 grade: e.grade,
             });
@@ -376,6 +380,34 @@ mod tests {
             plan(&store, &q),
             Err(PlanError::AmbiguousHistory { .. })
         ));
+    }
+
+    const FUSED_HISTORY: &str = r#"
+{"kind":"trope","id":"t_o","quality":"o","bearer":"b","context":"c","record":"r"}
+{"kind":"trope","id":"t_a","quality":"a","bearer":"b","context":"c","record":"r"}
+{"kind":"trope","id":"t_b","quality":"b","bearer":"b","context":"c","record":"r"}
+{"kind":"trope","id":"t_c","quality":"c","bearer":"b","context":"c","record":"r"}
+{"kind":"edge","id":"e_up","effect":"attenuate","from":"t_o","to":"t_a","grade":{"fate":{"quality":{"k":"Attenuated","delta":5},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Single"}}}
+{"kind":"edge","id":"e_fuse","effect":"fuse","from":["t_a","t_b"],"to":"t_c","grade":{"fate":{"quality":{"k":"Present"},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Fused","tau":"t"}}}
+{"kind":"use_model","name":"u","floor":{"fate":{"quality":{"k":"Attenuated","delta":9}}}}
+"#;
+
+    /// A fuse contributes BOTH sources' histories. Invoked from the source that
+    /// has no upstream of its own, the other source's lossy ancestor must still
+    /// be in the emitted document: leave it out and its loss is not judged.
+    #[test]
+    fn a_fuse_carries_both_sources_histories() {
+        let store = JsonlStore::load(FUSED_HISTORY).unwrap();
+        let q = parse("invoke \"b\" under use_model \"u\" show verdict").unwrap();
+        let p = plan(&store, &q).unwrap();
+        assert_eq!(p.terminus, "t_c");
+        let mut nodes: Vec<&str> = p.document.nodes.iter().map(|n| n.id.as_str()).collect();
+        nodes.sort_unstable();
+        assert_eq!(nodes, ["t_a", "t_b", "t_c", "t_o"]);
+        let fuse = p.document.edges.iter().find(|e| e.id == "e_fuse").unwrap();
+        assert_eq!(fuse.inputs, ["t_a", "t_b"]);
+        assert!(p.document.edges.iter().any(|e| e.id == "e_up"));
+        assert!(p.document.validate().is_ok());
     }
 
     /// Defect 3, at the wire: a merge demand must appear in the emitted floor.

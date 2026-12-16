@@ -295,11 +295,46 @@ fn a_delta_past_u32_is_refused_not_licensed() {
     assert!(r.stderr.contains("delta"), "{}", r.stderr);
 }
 
-/// Defect 3, after trope-checker tied the merge kind to the effect. Only a
-/// fuse blends, and this store's edges have one source, so a stored `Fused`
-/// merge cannot be true. It must be refused here, not sent to the checker.
-/// (That a merge demand reaches the emitted floor is tested in hermeneia-core;
-/// that the checker enforces it is trope-checker's `fuse-needs-single` case.)
+/// A two-source fuse edge with a labelled merge and full presence elsewhere.
+fn fuse_edge(id: &str, a: &str, b: &str, to: &str) -> String {
+    format!(
+        r#"{{"kind":"edge","id":"{}","effect":"fuse","from":["{}","{}"],"to":"{}","grade":{{"fate":{{"quality":{{"k":"Present"}},{}}},"bond":{{"k":"Intact"}},"merge":{{"k":"Fused","tau":"t"}}}}}}"#,
+        id, a, b, to, FULL
+    )
+}
+
+/// Defect 3, against the reference semantics, on a real fuse. Two particulars
+/// are blended into one under a label; the use demands an unmerged particular.
+/// Lose the demand and the verdict flips to p-sufficient, as the twin use shows.
+#[test]
+fn a_merge_demand_is_enforced_on_a_fuse() {
+    let lines = [
+        trope("t_a", "a"),
+        trope("t_b", "b"),
+        trope("t_c", "c"),
+        fuse_edge("e_fuse", "t_a", "t_b", "t_c"),
+        r#"{"kind":"use_model","name":"unmerged","floor":{"fate":{"quality":{"k":"Attenuated","delta":3}},"merge":{"k":"Single"}}}"#.to_string(),
+        r#"{"kind":"use_model","name":"blend-ok","floor":{"fate":{"quality":{"k":"Attenuated","delta":3}}}}"#.to_string(),
+    ];
+    let strict = query_store("fuse-strict", &lines, "a", "unmerged");
+    assert_eq!(
+        strict.code, 1,
+        "expected p-insufficient on the merge coordinate\n{}{}",
+        strict.stdout, strict.stderr
+    );
+    assert!(strict.stdout.contains("merge"), "{}", strict.stdout);
+    assert!(strict.stdout.contains("e_fuse"), "{}", strict.stdout);
+
+    let loose = query_store("fuse-loose", &lines, "a", "blend-ok");
+    assert_eq!(
+        loose.code, 0,
+        "without the merge demand the same fuse must be sufficient\n{}{}",
+        loose.stdout, loose.stderr
+    );
+}
+
+/// Only a fuse blends, so a `Fused` merge on a single-source edge cannot be
+/// true. It must be refused here, by name, not sent to the checker.
 #[test]
 fn a_fused_merge_on_a_single_source_edge_is_refused() {
     let lines = [

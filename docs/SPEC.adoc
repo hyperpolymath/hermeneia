@@ -282,9 +282,10 @@ Two limits follow, and both refuse instead of guessing:
 * A particular with more than one recorded derivation is refused
   (`AmbiguousHistory`). The checker accepts one producer per node, and choosing
   one would hide the other's loss.
-* The JSONL store's edges have one input, so it cannot record a `fuse`. A
-  history that needs one cannot be stored here yet. For the same reason a stored
-  `Fused` merge is refused on load: without a fuse it cannot be true.
+* A stored `fuse` is refused unless it names two distinct sources and carries a
+  `Fused` merge, and a `Fused` merge is refused on any other effect: only a fuse
+  blends. A fuse edge writes `"from"` as an array of two ids; every other edge
+  writes it as one string. Both sources' histories are emitted.
 
 === Stored grades and floors are read strictly
 

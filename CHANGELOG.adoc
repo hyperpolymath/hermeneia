@@ -8,6 +8,21 @@ https://semver.org/spec/v2.0.0.html[Semantic Versioning].
 
 === [Unreleased]
 
+==== Added
+
+* *The JSONL store records a `+fuse+` (2026-12-16).* Owner decision. A fuse edge
+writes `+"from"+` as an array of two distinct ids and must carry a `+Fused+`
+merge; every other edge keeps one source, written as a string. One source, three
+sources, the same source twice, a non-string entry, a `+Single+` merge on a
+fuse, and two sources on any other effect are load errors. `+StoreEdge::from+`
+is now a list. The planner walks both sources, so the history of each enters
+the emitted IR. `+a_merge_demand_is_enforced_on_a_fuse+` runs end to end
+against the checker: a fused particular is `+p-insufficient+` on the merge
+coordinate under a use that demands `+Single+`, and `+p-sufficient+` under the
+same use without that demand. The `+"from"+` key is kept; the IR and Vocarium
+say `+inputs+` and `+output+`, and aligning the stub with them is left for the
+Vocarium adapter.
+
 ==== Fixed
 
 * *A `+Fused+` merge on a single-source edge was sent to the checker
@@ -18,11 +33,9 @@ true. The store accepted it and the emitted IR drew `+validation-fault+` from
 the checker at trope-checker `+main+`; at the old pin the checker judged it.
 The loader now refuses it, naming the edge, and `+Document::validate+` mirrors
 both rules. The end-to-end test `+a_merge_demand_is_enforced+` built such an
-edge to show the checker enforcing a merge floor; it is replaced by
-`+a_fused_merge_on_a_single_source_edge_is_refused+`. No end-to-end test here
-now shows a merge floor failing, because this store cannot express a fuse; that
-a merge demand reaches the emitted floor is still tested in `+hermeneia-core+`.
-Whether the store should gain two-source fuse edges is flagged for the owner.
+edge to show the checker enforcing a merge floor; it now expects the refusal
+(`+a_fused_merge_on_a_single_source_edge_is_refused+`), and the merge floor is
+tested on a real fuse instead (next entry).
 
 * *Stack coherence: the checker pin (2026-12-15).* The slice workflow pins
 trope-checker at `+a964ea7+` (was `+0dceab6+`), the commit vocarium moves to in

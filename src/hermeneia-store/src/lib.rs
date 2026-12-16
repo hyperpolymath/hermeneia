@@ -38,7 +38,9 @@ pub struct Trope {
 pub struct StoreEdge {
     pub id: String,
     pub effect: String,
-    pub from: TropeId,
+    /// The sources: two distinct particulars for a `fuse`, one for any other
+    /// effect.
+    pub from: Vec<TropeId>,
     pub to: TropeId,
     pub grade: Grade,
 }
@@ -246,14 +248,58 @@ fn parse_grade(v: &Json) -> Result<Grade, String> {
     })
 }
 
-/// Only a fuse blends, so only a fuse carries a `Fused` merge (the IR schema
-/// ties the merge kind to the effect). A stored edge has one source, so a
-/// `Fused` merge on any other effect cannot be true and is refused here.
+/// The sources of an edge. A fuse blends two distinct particulars, so its
+/// `from` is an array of exactly two different ids. Every other effect has one
+/// source, written as a string.
+fn parse_sources(v: &Json, id: &str, effect: &str) -> Result<Vec<TropeId>, String> {
+    let from = v.get("from").ok_or("missing field 'from'")?;
+    if effect == "fuse" {
+        let two = from
+            .as_arr()
+            .ok_or_else(|| format!("edge '{}': a fuse needs 'from' as an array of two ids", id))?;
+        let ids: Vec<TropeId> = two
+            .iter()
+            .map(|x| x.as_str().map(str::to_string))
+            .collect::<Option<_>>()
+            .ok_or_else(|| format!("edge '{}': 'from' entries must be strings", id))?;
+        if ids.len() != 2 {
+            return Err(format!(
+                "edge '{}': a fuse takes exactly 2 sources, got {}",
+                id,
+                ids.len()
+            ));
+        }
+        if ids[0] == ids[1] {
+            return Err(format!("edge '{}': a fuse takes two distinct sources", id));
+        }
+        Ok(ids)
+    } else {
+        let one = from.as_str().ok_or_else(|| {
+            format!(
+                "edge '{}': effect '{}' takes one source, written as a string (only a fuse takes two)",
+                id, effect
+            )
+        })?;
+        Ok(vec![one.to_string()])
+    }
+}
+
+/// Only a fuse blends, so only a fuse carries a `Fused` merge, and a fuse that
+/// says `Single` claims a singleness it does not have (the IR schema ties the
+/// merge kind to the effect). Both mismatches are refused here.
 fn parse_edge(v: &Json) -> Result<StoreEdge, String> {
     let id = field(v, "id")?.to_string();
     let effect = field(v, "effect")?.to_string();
+    let from = parse_sources(v, &id, &effect)?;
     let grade = parse_grade(v.get("grade").ok_or("edge missing 'grade'")?)?;
-    if effect != "fuse" && matches!(grade.merge, Merge::Fused(_)) {
+    let fused = matches!(grade.merge, Merge::Fused(_));
+    if effect == "fuse" && !fused {
+        return Err(format!(
+            "edge '{}': a fuse must carry a Fused merge with a tau tag",
+            id
+        ));
+    }
+    if effect != "fuse" && fused {
         return Err(format!(
             "edge '{}': a Fused merge needs a fuse; effect '{}' blends nothing",
             id, effect
@@ -262,7 +308,7 @@ fn parse_edge(v: &Json) -> Result<StoreEdge, String> {
     Ok(StoreEdge {
         id,
         effect,
-        from: field(v, "from")?.to_string(),
+        from,
         to: field(v, "to")?.to_string(),
         grade,
     })
@@ -357,7 +403,7 @@ impl StoreProvider for JsonlStore {
             let nexts: Vec<&StoreEdge> = self
                 .edges
                 .iter()
-                .filter(|e| e.from == at && !seen.contains(&e.to))
+                .filter(|e| e.from.contains(&at) && !seen.contains(&e.to))
                 .collect();
             if nexts.is_empty() {
                 if !acc.is_empty() {
@@ -478,6 +524,71 @@ mod tests {
             r#"{{"kind":"edge","id":"e","effect":"attenuate","from":"a","to":"b","grade":{{{}}}}}"#,
             grade_body
         )
+    }
+
+    const FUSED_GRADE: &str = r#""fate":{"quality":{"k":"Present"},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Fused","tau":"t"}"#;
+    const SINGLE_GRADE: &str = r#""fate":{"quality":{"k":"Present"},"bearer":{"k":"Present"},"context":{"k":"Present"},"record":{"k":"Present"}},"bond":{"k":"Intact"},"merge":{"k":"Single"}"#;
+
+    fn edge_with(effect: &str, from: &str, grade_body: &str) -> String {
+        format!(
+            r#"{{"kind":"edge","id":"e","effect":"{}","from":{},"to":"c","grade":{{{}}}}}"#,
+            effect, from, grade_body
+        )
+    }
+
+    fn refused(src: &str, needle: &str) {
+        match JsonlStore::load(src) {
+            Err(StoreError::Malformed { msg, .. }) => assert!(msg.contains(needle), "{}", msg),
+            other => panic!("expected Malformed ({}), got {:?}", needle, other),
+        }
+    }
+
+    /// A fuse records two distinct sources and is found walking forward from
+    /// either of them.
+    #[test]
+    fn a_fuse_edge_loads_with_two_sources() {
+        let src = format!(
+            "{}\n{}\n{}\n{}\n",
+            r#"{"kind":"trope","id":"a","quality":"qa","bearer":"b","context":"c","record":"r"}"#,
+            r#"{"kind":"trope","id":"b","quality":"qb","bearer":"b","context":"c","record":"r"}"#,
+            r#"{"kind":"trope","id":"c","quality":"qc","bearer":"b","context":"c","record":"r"}"#,
+            edge_with("fuse", r#"["a","b"]"#, FUSED_GRADE)
+        );
+        let s = JsonlStore::load(&src).unwrap();
+        let into = s.edges_into("c").unwrap();
+        assert_eq!(into.len(), 1);
+        assert_eq!(into[0].from, vec!["a".to_string(), "b".to_string()]);
+        for start in ["a", "b"] {
+            let paths = s.paths_from(start).unwrap();
+            assert_eq!(paths.len(), 1, "from {}", start);
+            assert_eq!(paths[0].terminus, "c");
+        }
+    }
+
+    /// The shapes of a fuse the IR schema forbids are refused on load.
+    #[test]
+    fn a_malformed_fuse_fails_the_load() {
+        refused(&edge_with("fuse", r#""a""#, FUSED_GRADE), "array of two");
+        refused(&edge_with("fuse", r#"["a"]"#, FUSED_GRADE), "exactly 2");
+        refused(
+            &edge_with("fuse", r#"["a","b","c"]"#, FUSED_GRADE),
+            "exactly 2",
+        );
+        refused(&edge_with("fuse", r#"["a","a"]"#, FUSED_GRADE), "distinct");
+        refused(&edge_with("fuse", r#"["a",7]"#, FUSED_GRADE), "strings");
+        refused(
+            &edge_with("fuse", r#"["a","b"]"#, SINGLE_GRADE),
+            "Fused merge",
+        );
+    }
+
+    /// Only a fuse takes two sources.
+    #[test]
+    fn two_sources_on_another_effect_fail_the_load() {
+        refused(
+            &edge_with("attenuate", r#"["a","b"]"#, SINGLE_GRADE),
+            "one source",
+        );
     }
 
     /// Only a fuse blends: a single-source edge that declares `Fused` fails
